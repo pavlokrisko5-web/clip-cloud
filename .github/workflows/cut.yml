@@ -1,0 +1,36 @@
+name: Нарезка по ссылке
+
+on:
+  workflow_dispatch:          # вручную: GitHub → Actions → «Нарезка по ссылке» → Run workflow
+    inputs:
+      url: {description: "Ссылка на видео или запись Twitch", required: true}
+      count: {description: "Сколько клипов", default: "5"}
+      length: {description: "Длина: short (15–30 с), mid (30–60 с), long (до 90 с)", default: "mid"}
+  repository_dispatch:        # из Telegram: приёмник на планшете присылает ссылку сюда
+    types: [cut]
+
+concurrency:
+  group: cut-${{ github.event.inputs.url || github.event.client_payload.url }}
+
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - name: ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - run: pip install -q -r requirements.txt
+      - uses: actions/cache@v4      # модель распознавания речи (~480 МБ) не качаем каждый раз
+        with: {path: ~/.cache/huggingface, key: whisper-small}
+      - name: Нарезать и отправить в Telegram
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          URL: ${{ github.event.inputs.url || github.event.client_payload.url }}
+          COUNT: ${{ github.event.inputs.count || github.event.client_payload.count || '5' }}
+          LENGTH: ${{ github.event.inputs.length || github.event.client_payload.length || 'mid' }}
+        run: python cut.py "$URL" "$COUNT" "$LENGTH"
