@@ -1,0 +1,343 @@
+"""Облачная нарезка: ссылка на видео / запись Twitch → лучшие моменты → клипы в Telegram.
+
+Работает на сервере GitHub Actions (без видеокарты): звук → речь только в самых «живых» отрезках → Gemini выбирает
+законченные моменты → докачиваются только нужные куски видео → вертикальный клип 9:16: сверху видео, снизу
+геймплей-залипалка (CC BY, автор — в подписи), посередине крупные субтитры с подсветкой слова → Telegram.
+Переменные окружения: TG_TOKEN, TG_CHAT (кому слать), GEMINI_KEY (необязательно: без него — по громкости и речи).
+Запуск: python cut.py ССЫЛКА [клипов=5] [длина: short|mid|long]  ·  без TG_TOKEN клипы остаются в папке out/."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import random
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+OUT = pathlib.Path("out")
+LENGTHS = {"short": (15, 30), "mid": (30, 60), "long": (55, 90)}
+W, H, MID = 1080, 1920, 960  # кадр 9:16; верх — видео, низ — залипалка, субтитры на стыке
+# Геймплей без авторских претензий (CC BY: автор — в подписи к клипу); (ссылка, автор, длина в секундах)
+GAMEPLAY = [("https://www.youtube.com/watch?v=Ys2B5CKxc50", "GameplaysForFree", 496),
+            ("https://www.youtube.com/watch?v=Xo16J6fT1bE", "Kaiju - No Copyright Gameplay", 555),
+            ("https://www.youtube.com/watch?v=QqRRG1ZfsAs", "Dope Gameplays", 904),
+            ("https://www.youtube.com/watch?v=952ILTHDgC4", "Orbital - No Copyright Gameplay", 1198)]
+MODELS = ("gemini-3.5-flash", "gemini-3-flash-preview", "gemini-flash-latest", "gemini-3.5-flash-lite")
+
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
+
+
+def dur(path) -> float:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    return float(r.stdout.strip() or 0)
+
+
+def pcm(path, a=0.0, d=None, sr=16000):
+    import numpy as np
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, a):.2f}"] + (["-t", f"{d:.2f}"] if d else []) + [
+        "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"]
+    return np.frombuffer(subprocess.run(cmd, capture_output=True).stdout, dtype=np.int16).astype(np.float32) / 32768
+
+
+# ---------- скачивание ----------
+def ydl(extra=None):
+    import yt_dlp
+    return yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+                             "concurrent_fragment_downloads": 8, **(extra or {})})
+
+
+def fetch_audio(url) -> tuple[pathlib.Path, dict]:
+    with ydl({"format": "bestaudio/ba/worst", "outtmpl": str(OUT / "audio.%(ext)s")}) as y:
+        info = y.sanitize_info(y.extract_info(url, download=True))
+    return pathlib.Path(info["requested_downloads"][0]["filepath"]), info
+
+
+def fetch_part(info, a, b, k) -> pathlib.Path:
+    from yt_dlp.utils import download_range_func
+    twitch = str(info.get("extractor_key", "")).startswith("Twitch")
+    fmt = "b[height<=1080]/b" if twitch else "bv*[height<=1080][fps<=60]+ba/b[height<=1080]/b"
+    with ydl({"format": fmt, "merge_output_format": "mp4", "outtmpl": str(OUT / f"part{k}.%(ext)s"),
+              "download_ranges": download_range_func(None, [(max(0.0, a), b)])}) as y:
+        r = y.extract_info(info["webpage_url"], download=True)
+    return pathlib.Path(r["requested_downloads"][0]["filepath"])
+
+
+def lag(x, y, sr) -> float | None:
+    """Где в y начинается x (взаимная корреляция); не совпало — None."""
+    import numpy as np
+    x, y = x - x.mean(), y - y.mean()
+    n = 1 << (len(x) + len(y)).bit_length()
+    c = np.fft.irfft(np.fft.rfft(y, n) * np.conj(np.fft.rfft(x, n)), n)[:len(y) - len(x) + 1]
+    cs = np.concatenate([[0.0], np.cumsum(y.astype(np.float64) ** 2)])
+    ncc = c / (np.sqrt(np.maximum(cs[len(x):] - cs[:-len(x)], 1e-9)) * (np.linalg.norm(x) + 1e-9))
+    k = int(np.argmax(ncc))
+    return k / sr if ncc[k] >= 0.4 else None
+
+
+def part_start(part, audio, guess) -> float:
+    """Сайты режут куски по ключевым кадрам — настоящее начало куска ищем по звуку."""
+    sr, lo = 4000, max(0.0, guess - 30)
+    x, y = pcm(part, 1.0, 20.0, sr), pcm(audio, lo, 80.0, sr)
+    k = lag(x, y, sr) if len(x) >= sr * 5 and len(y) > len(x) else None
+    return lo + k - 1.0 if k is not None else guess
+
+
+# ---------- речь и моменты ----------
+def loudness(audio) -> list[float]:
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(audio), "-vn", "-af",
+                        "aresample=8000,asetnsamples=8000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level",
+                        "-f", "null", "-"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return [float(v) if v not in ("-inf", "inf", "nan") else -90.0 for v in re.findall(r"RMS_level=(\S+)", r.stderr)]
+
+
+def hot_windows(loud, n, win=120) -> list[tuple[float, float]]:
+    """Самые «живые» 2-минутные отрезки длинного видео (всплески громкости) — распознаём только их."""
+    import numpy as np
+    x = np.array(loud or [-90.0])
+    z = (x - x.mean()) / (x.std() or 1)
+    scores = sorted(((float(np.sort(z[s:s + win])[-max(1, win // 10):].mean() + 0.5 * z[s:s + win].std()), s)
+                     for s in range(0, max(1, len(z) - 30), win // 2)), reverse=True)
+    chosen = []
+    for _, s in scores:
+        if all(abs(s - c) >= win for c in chosen):
+            chosen.append(s)
+        if len(chosen) >= max(8, 3 * n):
+            break
+    return [(float(s), float(min(len(z), s + win))) for s in sorted(chosen)]
+
+
+def transcribe(audio, windows) -> tuple[list[list], list[tuple]]:
+    """Фразы [начало, конец, текст] и слова (начало, конец, слово) по отрезкам; процессор сервера, язык — сам."""
+    from faster_whisper import WhisperModel
+    model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+    segs, words, lang = [], [], None
+    for a, b in windows:
+        out, info = model.transcribe(pcm(audio, a, b - a), language=lang, vad_filter=True, beam_size=1, word_timestamps=True)
+        lang = lang or info.language
+        for s in out:
+            segs.append([round(a + s.start, 2), round(a + s.end, 2), s.text.strip()])
+            words += [(a + w.start, a + w.end, w.word.strip()) for w in s.words or [] if w.word.strip()]
+        print(f"  речь {a / 60:.0f}–{b / 60:.0f} мин: {len(segs)} фраз", flush=True)
+    return segs, words
+
+
+def gemini(prompt) -> object:
+    key = os.environ.get("GEMINI_KEY", "")
+    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
+                       "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}}).encode()
+    for attempt in range(8):
+        req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{MODELS[attempt % len(MODELS)]}"
+                                     ":generateContent", data=body, method="POST",
+                                     headers={"Content-Type": "application/json", "x-goog-api-key": key})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                text = "".join(p.get("text", "") for p in json.load(r)["candidates"][0]["content"]["parts"])
+            return json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip()))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, KeyError, ValueError) as e:
+            print("  Gemini:", getattr(e, "code", type(e).__name__), flush=True)
+            time.sleep(4 * (attempt + 1))
+    raise RuntimeError("Gemini не ответил")
+
+
+def snap(segs, t, edge):
+    pts = [s[0] if edge == "start" else s[1] for s in segs]
+    return min(pts, key=lambda p: abs(p - t)) if pts else t
+
+
+def pick(segs, loud, n, lmin, lmax, title) -> list[dict]:
+    """Gemini выбирает законченные истории с цепляющим началом; без ключа или при сбое — громкость + плотность речи."""
+    if os.environ.get("GEMINI_KEY"):
+        try:
+            lines = "\n".join(f"[{s[0]:.1f}-{s[1]:.1f}] {s[2]}" for s in segs)[:150_000]
+            res = gemini(f"Ты монтажёр вертикальных клипов (TikTok, Shorts). Видео: {title}.\n"
+                         f"Выбери до {n} лучших моментов длиной {lmin}-{lmax} секунд. Каждый — законченная мини-история: "
+                         "первые 3 секунды цепляют (вопрос, спор, странное заявление, начало действия), есть развязка "
+                         "(шутка, реакция, вывод, неожиданность), понятно без остального видео. Начало и конец — на границах "
+                         "реплик из списка; моменты не пересекаются; отрезки расшифровки могут идти с пропусками — момент "
+                         "целиком внутри одного куска.\n"
+                         "Упаковка для нового канала (цель — охват и подписки; зритель НЕ видел исходник, его и канал не упоминай), "
+                         "на языке видео:\n"
+                         "title — до 60 знаков, понятно с первого прочтения: кто/что конкретно и что происходит + интрига "
+                         "(«Залезли в заброшенное метро — и нас поймала охрана»); без дат, номеров, КАПСА; 1 эмодзи в конце можно;\n"
+                         "description — 2-3 коротких предложения: в чём ситуация и почему досмотреть; последнее — вопрос зрителю "
+                         "для комментариев; без ссылок;\n"
+                         "tags — 6-8 хэштегов без #: 2-3 широких популярных по теме, 3-4 точных (места, игры, люди, предметы, "
+                         "по которым ищут; не глаголы), 1 про формат (интересное, жиза); только про то, что есть в клипе.\n"
+                         'Ответ — JSON-массив [{"start": секунды, "end": секунды, "title": "...", "description": "...", '
+                         '"tags": [...], "score": 1-10}].\n' + lines)
+            out = []
+            for m in sorted(res if isinstance(res, list) else [], key=lambda m: -float(m.get("score") or 0)):
+                a, b = snap(segs, float(m["start"]), "start"), snap(segs, float(m["end"]), "end")
+                if lmin * 0.7 <= b - a <= lmax * 1.3 and all(b <= o["start"] or a >= o["end"] for o in out):
+                    tags = dict.fromkeys(re.sub(r"\W", "", str(t)).lower() for t in (m.get("tags") or [])[:8])
+                    out.append({"start": a - 0.15, "end": b + 0.3, "title": str(m.get("title") or "").strip()[:70],
+                                "desc": re.sub(r"https?://\S+", "", str(m.get("description") or "")).strip()[:400],
+                                "tags": [t for t in tags if t]})
+                if len(out) >= n:
+                    break
+            if out:
+                return sorted(out, key=lambda m: m["start"])
+        except Exception as e:  # noqa: BLE001
+            print("  Gemini не помог:", e, flush=True)
+    mean = sum(loud) / max(1, len(loud))
+    cands = []
+    for i in range(len(segs)):
+        for j in range(i, len(segs)):
+            a, b = segs[i][0], segs[j][1]
+            if b - a > lmax:
+                break
+            if b - a >= lmin:
+                score = max(loud[int(a):int(b) + 1] or [mean]) - mean + 3 * len(" ".join(s[2] for s in segs[i:j + 1]).split()) / (b - a)
+                cands.append({"start": a - 0.15, "end": b + 0.3, "score": score, "title": segs[i][2][:60]})
+    out = []
+    for c in sorted(cands, key=lambda c: -c["score"]):
+        if all(c["end"] <= o["start"] or c["start"] >= o["end"] for o in out):
+            out.append(c)
+        if len(out) >= n:
+            break
+    return sorted(out, key=lambda m: m["start"])
+
+
+# ---------- нарезка и доставка ----------
+def fetch_gameplay(k, d) -> tuple[pathlib.Path | None, str]:
+    """Случайный кусок геймплея нужной длины (только картинка, 720p); не скачался — клип без залипалки."""
+    from yt_dlp.utils import download_range_func
+    url, who, total = GAMEPLAY[k % len(GAMEPLAY)]
+    a = random.uniform(20, max(21, total - d - 20))
+    try:
+        with ydl({"format": "bv*[height<=720][ext=mp4]/bv*[height<=720]", "outtmpl": str(OUT / f"game{k}.%(ext)s"),
+                  "download_ranges": download_range_func(None, [(a, a + d + 2)])}) as y:
+            r = y.extract_info(url, download=True)
+        return pathlib.Path(r["requested_downloads"][0]["filepath"]), f"Геймплей: {who} (CC BY)"
+    except Exception as e:  # noqa: BLE001
+        print("  геймплей не скачался:", type(e).__name__, flush=True)
+        return None, ""
+
+
+def cues(words, t0, t1) -> list[tuple[float, float, str]]:
+    """Субтитры по 1–3 слова; текущее слово подсвечено жёлтым. Время — от начала клипа."""
+    ws = [(max(0.0, a - t0), min(t1, b) - t0, w) for a, b, w in words if b > t0 + 0.05 and a < t1 - 0.05]
+    groups, cur = [], []
+    for w in ws:
+        if cur and (len(cur) == 3 or w[0] - cur[-1][1] > 0.45 or cur[-1][2][-1:] in ".?!,"):
+            groups.append(cur)
+            cur = []
+        cur.append(w)
+    groups += [cur] if cur else []
+    out = []
+    for g in groups:
+        for i, (a, b, _) in enumerate(g):
+            end = g[i + 1][0] if i + 1 < len(g) else b + 0.25
+            text = " ".join(("{\\c&H00E5FF&}" + x.upper() + "{\\c&HFFFFFF&}") if j == i else x.upper()
+                            for j, (_, _, x) in enumerate(g))
+            out.append((a, end, text))
+    return out
+
+
+def make_ass(cs, path, y):
+    t = lambda s: f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:05.2f}"  # noqa: E731
+    path.write_text("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n\n[V4+ Styles]\n"
+                    "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, "
+                    "Shadow, Alignment, MarginL, MarginR, MarginV\n"
+                    "Style: S,DejaVu Sans,82,&H00FFFFFF,&H00000000,&H80000000,-1,1,7,3,5,60,60,0\n\n[Events]\n"
+                    "Format: Layer, Start, End, Style, Text\n" +
+                    "".join(f"Dialogue: 0,{t(a)},{t(b)},S,{{\\pos(540,{y})}}{x}\n" for a, b, x in cs), encoding="utf-8")
+
+
+def cut_clip(part, a, d, out, subs=None, game=None):
+    """9:16: верх — видео, низ — геймплей, субтитры на стыке. Без геймплея — видео целиком на размытом фоне.
+    Влезает в лимит Telegram 50 МБ."""
+    if game:
+        vf = (f"[0:v]scale={W}:{MID}:force_original_aspect_ratio=increase,crop={W}:{MID},setsar=1,fps=30[t];"
+              f"[1:v]scale={W}:{H - MID}:force_original_aspect_ratio=increase,crop={W}:{H - MID},setsar=1,fps=30[b];[t][b]vstack")
+    else:
+        vf = (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
+              f"[b]scale={W}:-2,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
+    vf += f",ass={pathlib.Path(subs).as_posix()}[v]" if subs else "[v]"
+    for rate in ("5M", "3M", "1.6M"):  # потолок 5 Мбит/с: минутный клип ≈ 38 МБ — сразу в лимит
+        q = ["-crf", "21", "-maxrate", rate, "-bufsize", rate]
+        ff("-ss", f"{max(0.0, a):.3f}", "-t", f"{d:.3f}", "-i", part, *(["-i", game] if game else []),
+           "-filter_complex", vf, "-map", "[v]", "-map", "0:a:0?", "-t", f"{d:.3f}",
+           "-c:v", "libx264", "-preset", "veryfast", *q, "-pix_fmt", "yuv420p",
+           "-af", f"afade=t=in:d=0.03,afade=t=out:st={max(0.0, d - 0.06):.3f}:d=0.06", "-c:a", "aac", "-b:a", "160k",
+           "-movflags", "+faststart", out)
+        if out.stat().st_size < 49 * 2**20:
+            return out
+    return out
+
+
+def telegram(method, data, files=None):
+    """Запрос к Bot API; видео уходит multipart через curl (есть на сервере)."""
+    token = os.environ.get("TG_TOKEN")
+    if not token:
+        return None
+    cmd = ["curl", "-s", "-m", "300", f"https://api.telegram.org/bot{token}/{method}"]
+    for k, v in data.items():
+        cmd += ["--form-string", f"{k}={v}"]
+    for k, v in (files or {}).items():
+        cmd += ["-F", f"{k}=@{v}"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return json.loads(r.stdout or "{}")
+
+
+def main():
+    url = sys.argv[1]
+    n = max(1, min(10, int(sys.argv[2]) if len(sys.argv) > 2 else 5))
+    lmin, lmax = LENGTHS.get(sys.argv[3] if len(sys.argv) > 3 else "mid", LENGTHS["mid"])
+    chat = os.environ.get("TG_CHAT", "")
+    OUT.mkdir(exist_ok=True)
+    say = lambda t: (print(t, flush=True), telegram("sendMessage", {"chat_id": chat, "text": t}))  # noqa: E731
+    try:
+        audio, info = fetch_audio(url)
+        title, who = info.get("title") or "видео", info.get("channel") or info.get("uploader") or ""
+        total = dur(audio)
+        print(f"Режу «{title[:80]}» ({total / 60:.0f} мин): ищу лучшие моменты…")
+        loud = loudness(audio)
+        windows = [(0.0, total)] if total <= 600 else hot_windows(loud, n)
+        segs, words = transcribe(audio, windows)
+        moments = pick(segs, loud, n, lmin, lmax, f"{title} — {who}")
+        if not moments:
+            return say("😕 Не нашёл подходящих моментов с речью в этом видео.")
+        for k, m in enumerate(moments, 1):
+            part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
+            start = part_start(part, audio, max(0.0, m["start"] - 6))
+            d = m["end"] - m["start"]
+            game, _ = fetch_gameplay(k, d)
+            subs = OUT / "subs.ass"
+            make_ass(cues(words, m["start"], m["end"]), subs, MID if game else 1500)
+            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game)
+            part.unlink(missing_ok=True)
+            if game:
+                game.unlink(missing_ok=True)
+            tags = " ".join("#" + t for t in dict.fromkeys(["рекомендации", *m.get("tags", [])]))  # без ссылок на исходник
+            cap = f"{m['title']}\n\n{tags}"  # в чат — только видео, название и хэштеги
+            res = telegram("sendVideo", {"chat_id": chat, "caption": cap[:1000], "supports_streaming": "true"}, {"video": clip})
+            print(f"клип {k}: {m['end'] - m['start']:.0f} с, {clip.stat().st_size / 2**20:.1f} МБ",
+                  "отправлен" if (res or {}).get("ok") else f"не отправлен: {res}", flush=True)
+        print(f"Готово: {len(moments)} клипов из «{title[:60]}».")
+    except Exception as e:  # noqa: BLE001 — сообщить в Telegram, что пошло не так
+        say(f"⚠️ Нарезка не удалась: {type(e).__name__}: {str(e)[:300]}")
+        raise
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        import numpy as np
+        y = np.random.default_rng(1).standard_normal(4000 * 60).astype(np.float32)
+        assert abs(lag(y[4000 * 21:4000 * 41], y, 4000) - 21.0) < 1e-3
+        segs = [[i * 5.0, i * 5 + 4.5, f"фраза {i}"] for i in range(30)]
+        ms = pick(segs, [-30.0] * 150, 3, 15, 30, "тест")
+        assert ms and all(14 <= m["end"] - m["start"] <= 31 for m in ms), ms
+        assert len(hot_windows([-40.0] * 3000 + [-5.0] * 60 + [-40.0] * 3000, 2)) >= 2
+        cs = cues([(10.0, 10.3, "раз"), (10.3, 10.6, "два,"), (10.7, 11.0, "три"), (12.0, 12.4, "четыре")], 10.0, 20.0)
+        assert [round(c[0], 1) for c in cs] == [0.0, 0.3, 0.7, 2.0] and cs[0][2].startswith("{\\c&H00E5FF&}РАЗ"), cs
+        print("cut selftest ok")
+    else:
+        main()
