@@ -123,7 +123,7 @@ def hot_windows(loud, n, win=120) -> list[tuple[float, float]]:
     for _, s in scores:
         if all(abs(s - c) >= win for c in chosen):
             chosen.append(s)
-        if len(chosen) >= max(8, 3 * n):
+        if len(chosen) >= max(4, 2 * n + 2):  # меньше отрезков — быстрее распознавание
             break
     return [(float(s), float(min(len(z), s + win))) for s in sorted(chosen)]
 
