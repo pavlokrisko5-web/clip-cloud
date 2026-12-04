@@ -7,6 +7,7 @@
 Запуск: python cut.py ССЫЛКА [клипов=5] [длина: short|mid|long]  ·  без TG_TOKEN клипы остаются в папке out/."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pathlib
@@ -221,9 +222,13 @@ def pick(segs, loud, n, lmin, lmax, title) -> list[dict]:
 
 
 # ---------- нарезка и доставка ----------
-def fetch_gameplay(k, d) -> tuple[pathlib.Path | None, str]:
+GAME_KIND = {"minecraft": (0, 3), "subway": (1,), "gta": (2,)}  # индексы в GAMEPLAY
+
+
+def fetch_gameplay(k, d, kind="random") -> tuple[pathlib.Path | None, str]:
     """Случайный кусок геймплея нужной длины (только картинка, 720p); нет файла — клип без залипалки."""
-    name, who = GAMEPLAY[k % len(GAMEPLAY)]
+    pool = GAME_KIND.get(kind) or range(len(GAMEPLAY))
+    name, who = GAMEPLAY[pool[k % len(pool)]]
     f = GAME_DIR / name
     try:
         if not f.exists():
@@ -239,8 +244,12 @@ def fetch_gameplay(k, d) -> tuple[pathlib.Path | None, str]:
         return None, ""
 
 
-def cues(words, t0, t1) -> list[tuple[float, float, str]]:
-    """Субтитры по 1–3 слова; текущее слово подсвечено жёлтым. Время — от начала клипа."""
+COLORS = {"yellow": "&H00E5FF&", "green": "&H5CFF3C&", "pink": "&HA64DFF&", "white": "&HFFFFFF&"}  # ASS: &HBBGGRR&
+
+
+def cues(words, t0, t1, hl="&H00E5FF&") -> list[tuple[float, float, str]]:
+    """Субтитры по 1–3 слова в одну строку; текущее слово подсвечено. Время — от начала клипа.
+    Надписи не накладываются (иначе текст дёргается), короткие паузы между ними не мигают."""
     ws = [(max(0.0, a - t0), min(t1, b) - t0, w) for a, b, w in words if b > t0 + 0.05 and a < t1 - 0.05]
     groups, cur = [], []
     for w in ws:
@@ -253,10 +262,14 @@ def cues(words, t0, t1) -> list[tuple[float, float, str]]:
     for g in groups:
         for i, (a, b, _) in enumerate(g):
             end = g[i + 1][0] if i + 1 < len(g) else b + 0.25
-            text = " ".join(("{\\c&H00E5FF&}" + x.upper() + "{\\c&HFFFFFF&}") if j == i else x.upper()
+            text = " ".join(("{\\c" + hl + "}" + x.upper() + "{\\c&HFFFFFF&}") if j == i else x.upper()
                             for j, (_, _, x) in enumerate(g))
             out.append((a, end, text))
-    return out
+    for i in range(len(out) - 1):
+        a, b, x = out[i]
+        nxt = out[i + 1][0]
+        out[i] = (a, nxt if nxt - b < 0.6 else min(b, nxt), x)
+    return [c for c in out if c[1] - c[0] >= 0.04]
 
 
 def make_ass(cs, path, y):
@@ -269,12 +282,17 @@ def make_ass(cs, path, y):
                     "".join(f"Dialogue: 0,{t(a)},{t(b)},S,{{\\pos(540,{y})}}{x}\n" for a, b, x in cs), encoding="utf-8")
 
 
-def cut_clip(part, a, d, out, subs=None, game=None):
-    """9:16: верх — видео, низ — геймплей, субтитры на стыке. Без геймплея — видео целиком на размытом фоне.
-    Влезает в лимит Telegram 50 МБ."""
-    if game:
+SUB_Y = {"split": MID, "blur": 1500, "full": 1400}  # где субтитры в каждом дизайне
+
+
+def cut_clip(part, a, d, out, subs=None, game=None, layout="split"):
+    """9:16. split: верх — видео, низ — геймплей, субтитры на стыке; blur: видео целиком на размытом фоне;
+    full: видео на весь экран (обрезка по центру). split без геймплея — как blur. Влезает в лимит Telegram 50 МБ."""
+    if game and layout == "split":
         vf = (f"[0:v]scale={W}:{MID}:force_original_aspect_ratio=increase,crop={W}:{MID},setsar=1,fps=30[t];"
               f"[1:v]scale={W}:{H - MID}:force_original_aspect_ratio=increase,crop={W}:{H - MID},setsar=1,fps=30[b];[t][b]vstack")
+    elif layout == "full":
+        vf = f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30"
     else:
         vf = (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
               f"[b]scale={W}:-2,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
@@ -305,11 +323,29 @@ def telegram(method, data, files=None):
     return json.loads(r.stdout or "{}")
 
 
+def save_result(title, url, clips):
+    """«Мои нарезки» в боте: results/<JOB_ID>.json в репозитории — название и file_id клипов (переслать мгновенно)."""
+    job = re.sub(r"\W", "", os.environ.get("JOB_ID", ""))
+    if not (job and clips):
+        return
+    body = {"message": f"нарезка {job}", "content": base64.b64encode(json.dumps(
+        {"title": title, "url": url, "at": int(time.time()), "clips": clips}, ensure_ascii=False).encode()).decode()}
+    try:
+        gh("-X", "PUT", "-d", json.dumps(body), f"https://api.github.com/repos/{os.environ.get('REPO', '')}/contents/results/{job}.json")
+    except RuntimeError as e:
+        print("  список нарезок не сохранён:", e, flush=True)
+
+
 def main():
     url = sys.argv[1]
     n = max(1, min(10, int(sys.argv[2]) if len(sys.argv) > 2 else 5))
     lmin, lmax = LENGTHS.get(sys.argv[3] if len(sys.argv) > 3 else "mid", LENGTHS["mid"])
     chat = os.environ.get("TG_CHAT", "")
+    if os.environ.get("QUIET"):  # проверочный прогон: в чат владельца ничего не шлём, клипы — только в артефакт
+        os.environ.pop("TG_TOKEN", None)
+    layout = os.environ.get("LAYOUT") or "split"
+    hl = COLORS.get(os.environ.get("SUBS") or "yellow")  # None — без субтитров
+    kind = os.environ.get("GAME") or "random"
     OUT.mkdir(exist_ok=True)
     say = lambda t: (print(t, flush=True), telegram("sendMessage", {"chat_id": chat, "text": t}))  # noqa: E731
     try:
@@ -328,6 +364,9 @@ def main():
         moments = pick(segs, loud, n, lmin, lmax, f"{title} — {who}")
         if not moments:
             return say("😕 Не нашёл подходящих моментов с речью в этом видео.")
+        head = telegram("sendMessage", {"chat_id": chat, "text": f"📁 {title[:200]}"}) or {}  # «папка»: клипы — ответами на неё
+        reply = {"reply_to_message_id": head["result"]["message_id"]} if head.get("ok") else {}
+        done = []
         for k, m in enumerate(moments, 1):
             if aid:  # всё видео уже здесь — режем прямо из него
                 part, start = audio, 0.0
@@ -335,19 +374,24 @@ def main():
                 part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
                 start = part_start(part, audio, max(0.0, m["start"] - 6))
             d = m["end"] - m["start"]
-            game, _ = fetch_gameplay(k, d)
-            subs = OUT / "subs.ass"
-            make_ass(cues(words, m["start"], m["end"]), subs, MID if game else 1500)
-            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game)
+            game = fetch_gameplay(k, d, kind)[0] if layout == "split" else None
+            subs = OUT / "subs.ass" if hl else None
+            if subs:
+                make_ass(cues(words, m["start"], m["end"], hl), subs, SUB_Y["split" if game else layout if layout == "full" else "blur"])
+            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, layout)
             if part != audio:
                 part.unlink(missing_ok=True)
             if game:
                 game.unlink(missing_ok=True)
             tags = " ".join("#" + t for t in dict.fromkeys(["рекомендации", *m.get("tags", [])]))  # без ссылок на исходник
             cap = f"{m['title']}\n\n{tags}"  # в чат — только видео, название и хэштеги
-            res = telegram("sendVideo", {"chat_id": chat, "caption": cap[:1000], "supports_streaming": "true"}, {"video": clip})
+            res = telegram("sendVideo", {"chat_id": chat, "caption": cap[:1000], "supports_streaming": "true", **reply},
+                           {"video": clip}) or {}
+            if res.get("ok"):
+                done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000]})
             print(f"клип {k}: {m['end'] - m['start']:.0f} с, {clip.stat().st_size / 2**20:.1f} МБ",
-                  "отправлен" if (res or {}).get("ok") else f"не отправлен: {res}", flush=True)
+                  "отправлен" if res.get("ok") else f"не отправлен: {res}", flush=True)
+        save_result(title, url, done)
         print(f"Готово: {len(moments)} клипов из «{title[:60]}».")
     except Exception as e:  # noqa: BLE001 — сообщить в Telegram, что пошло не так
         say(f"⚠️ Нарезка не удалась: {type(e).__name__}: {str(e)[:300]}")
@@ -365,6 +409,8 @@ if __name__ == "__main__":
         assert len(hot_windows([-40.0] * 3000 + [-5.0] * 60 + [-40.0] * 3000, 2)) >= 2
         cs = cues([(10.0, 10.3, "раз"), (10.3, 10.6, "два,"), (10.7, 11.0, "три"), (12.0, 12.4, "четыре")], 10.0, 20.0)
         assert [round(c[0], 1) for c in cs] == [0.0, 0.3, 0.7, 2.0] and cs[0][2].startswith("{\\c&H00E5FF&}РАЗ"), cs
+        assert all(cs[i][1] <= cs[i + 1][0] for i in range(len(cs) - 1)), cs  # надписи не накладываются — не дёргаются
+        assert cs[1][1] == cs[2][0], cs  # пауза 0,1 с между группами не мигает
         print("cut selftest ok")
     else:
         main()
