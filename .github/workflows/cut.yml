@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   cut:
+    if: github.actor == github.repository_owner   # репозиторий публичный: чужие запуски не выполняются
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
