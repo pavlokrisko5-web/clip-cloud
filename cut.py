@@ -21,11 +21,26 @@ import urllib.request
 OUT = pathlib.Path("out")
 LENGTHS = {"short": (15, 30), "mid": (30, 60), "long": (55, 90)}
 W, H, MID = 1080, 1920, 960  # кадр 9:16; верх — видео, низ — залипалка, субтитры на стыке
-# Геймплей без авторских претензий (CC BY: автор — в подписи к клипу); (ссылка, автор, длина в секундах)
-GAMEPLAY = [("https://www.youtube.com/watch?v=Ys2B5CKxc50", "GameplaysForFree", 496),
-            ("https://www.youtube.com/watch?v=Xo16J6fT1bE", "Kaiju - No Copyright Gameplay", 555),
-            ("https://www.youtube.com/watch?v=QqRRG1ZfsAs", "Dope Gameplays", 904),
-            ("https://www.youtube.com/watch?v=952ILTHDgC4", "Orbital - No Copyright Gameplay", 1198)]
+# Геймплей CC BY (YouTube не пускает серверы GitHub, поэтому 720p-копии лежат в релизе «gameplay» репозитория,
+# в Actions кэшируются в gameplay/): (файл в релизе, автор)
+GAMEPLAY = [("game1.mp4", "GameplaysForFree"), ("game2.mp4", "Kaiju - No Copyright Gameplay"),
+            ("game3.mp4", "Dope Gameplays"), ("game4.mp4", "Orbital - No Copyright Gameplay")]
+GAME_DIR = pathlib.Path("gameplay")
+API = f"https://api.github.com/repos/{os.environ.get('REPO', '')}/releases"
+
+
+def gh(*args) -> str:
+    """Запрос к API релизов репозитория токеном самого запуска (GITHUB_TOKEN)."""
+    r = subprocess.run(["curl", "-sfL", "-H", f"Authorization: Bearer {os.environ.get('GH_API_TOKEN', '')}", *map(str, args)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"GitHub API: curl {r.returncode}")
+    return r.stdout
+
+
+def asset(aid, dest) -> pathlib.Path:
+    gh("-H", "Accept: application/octet-stream", "-o", dest, f"{API}/assets/{aid}")
+    return pathlib.Path(dest)
 MODELS = ("gemini-3.5-flash", "gemini-3-flash-preview", "gemini-flash-latest", "gemini-3.5-flash-lite")
 
 
@@ -207,15 +222,18 @@ def pick(segs, loud, n, lmin, lmax, title) -> list[dict]:
 
 # ---------- нарезка и доставка ----------
 def fetch_gameplay(k, d) -> tuple[pathlib.Path | None, str]:
-    """Случайный кусок геймплея нужной длины (только картинка, 720p); не скачался — клип без залипалки."""
-    from yt_dlp.utils import download_range_func
-    url, who, total = GAMEPLAY[k % len(GAMEPLAY)]
-    a = random.uniform(20, max(21, total - d - 20))
+    """Случайный кусок геймплея нужной длины (только картинка, 720p); нет файла — клип без залипалки."""
+    name, who = GAMEPLAY[k % len(GAMEPLAY)]
+    f = GAME_DIR / name
     try:
-        with ydl({"format": "bv*[height<=720][ext=mp4]/bv*[height<=720]", "outtmpl": str(OUT / f"game{k}.%(ext)s"),
-                  "download_ranges": download_range_func(None, [(a, a + d + 2)])}) as y:
-            r = y.extract_info(url, download=True)
-        return pathlib.Path(r["requested_downloads"][0]["filepath"]), f"Геймплей: {who} (CC BY)"
+        if not f.exists():
+            GAME_DIR.mkdir(exist_ok=True)
+            aid = next(a["id"] for a in json.loads(gh(f"{API}/tags/gameplay"))["assets"] if a["name"] == name)
+            asset(aid, f)
+        a = random.uniform(5, max(6, dur(f) - d - 5))
+        seg = OUT / f"game{k}.mp4"
+        ff("-ss", f"{a:.2f}", "-t", f"{d + 1:.2f}", "-i", f, "-an", "-c", "copy", seg)
+        return seg, f"Геймплей: {who} (CC BY)"
     except Exception as e:  # noqa: BLE001
         print("  геймплей не скачался:", type(e).__name__, flush=True)
         return None, ""
@@ -295,7 +313,12 @@ def main():
     OUT.mkdir(exist_ok=True)
     say = lambda t: (print(t, flush=True), telegram("sendMessage", {"chat_id": chat, "text": t}))  # noqa: E731
     try:
-        audio, info = fetch_audio(url)
+        if aid := os.environ.get("ASSET_ID"):  # YouTube: видео скачал планшет и выложил в релиз inbox
+            audio = asset(aid, OUT / "source.mp4")
+            gh("-X", "DELETE", f"{API}/assets/{aid}")  # забрали — из релиза сразу убираем
+            info = {"title": os.environ.get("TITLE"), "webpage_url": url}
+        else:
+            audio, info = fetch_audio(url)
         title, who = info.get("title") or "видео", info.get("channel") or info.get("uploader") or ""
         total = dur(audio)
         print(f"Режу «{title[:80]}» ({total / 60:.0f} мин): ищу лучшие моменты…")
@@ -306,14 +329,18 @@ def main():
         if not moments:
             return say("😕 Не нашёл подходящих моментов с речью в этом видео.")
         for k, m in enumerate(moments, 1):
-            part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
-            start = part_start(part, audio, max(0.0, m["start"] - 6))
+            if aid:  # всё видео уже здесь — режем прямо из него
+                part, start = audio, 0.0
+            else:
+                part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
+                start = part_start(part, audio, max(0.0, m["start"] - 6))
             d = m["end"] - m["start"]
             game, _ = fetch_gameplay(k, d)
             subs = OUT / "subs.ass"
             make_ass(cues(words, m["start"], m["end"]), subs, MID if game else 1500)
             clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game)
-            part.unlink(missing_ok=True)
+            if part != audio:
+                part.unlink(missing_ok=True)
             if game:
                 game.unlink(missing_ok=True)
             tags = " ".join("#" + t for t in dict.fromkeys(["рекомендации", *m.get("tags", [])]))  # без ссылок на исходник
