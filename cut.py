@@ -253,7 +253,7 @@ def cues(words, t0, t1, hl="&H00E5FF&") -> list[tuple[float, float, str]]:
     ws = [(max(0.0, a - t0), min(t1, b) - t0, w) for a, b, w in words if b > t0 + 0.05 and a < t1 - 0.05]
     groups, cur = [], []
     for w in ws:
-        if cur and (len(cur) == 3 or len(" ".join(x[2] for x in cur)) + len(w[2]) > 17 or w[0] - cur[-1][1] > 0.45 or cur[-1][2][-1:] in ".?!,"):
+        if cur and (len(cur) == 3 or len(" ".join(x[2] for x in cur)) + 1 + len(w[2]) > 16 or w[0] - cur[-1][1] > 0.45 or cur[-1][2][-1:] in ".?!,"):
             groups.append(cur)
             cur = []
         cur.append(w)
