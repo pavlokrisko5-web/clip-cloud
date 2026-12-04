@@ -9,9 +9,6 @@ on:
   repository_dispatch:        # из Telegram: бот на планшете присылает ссылку (YouTube — уже скачанное видео в релизе inbox)
     types: [cut]
 
-concurrency:
-  group: cut-${{ github.event.inputs.url || github.event.client_payload.url }}
-
 permissions:
   contents: write             # забрать и удалить видео из релиза inbox, скачать геймплей из релиза gameplay
 
@@ -40,6 +37,11 @@ jobs:
           REPO: ${{ github.repository }}
           ASSET_ID: ${{ github.event.client_payload.asset_id }}
           TITLE: ${{ github.event.client_payload.title }}
+          JOB_ID: ${{ github.event.client_payload.id }}
+          LAYOUT: ${{ github.event.client_payload.layout }}
+          SUBS: ${{ github.event.client_payload.subs }}
+          GAME: ${{ github.event.client_payload.game }}
+          QUIET: ${{ github.event.client_payload.quiet }}
           URL: ${{ github.event.inputs.url || github.event.client_payload.url }}
           COUNT: ${{ github.event.inputs.count || github.event.client_payload.count || '5' }}
           LENGTH: ${{ github.event.inputs.length || github.event.client_payload.length || 'mid' }}
