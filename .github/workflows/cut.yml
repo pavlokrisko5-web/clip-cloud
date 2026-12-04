@@ -27,8 +27,8 @@ jobs:
       - name: ffmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - run: pip install -q -r requirements.txt
-      - uses: actions/cache@v4      # модель распознавания речи (~480 МБ) не качаем каждый раз
-        with: {path: ~/.cache/huggingface, key: whisper-small}
+      - uses: actions/cache@v4      # модель распознавания речи (~1,6 ГБ) не качаем каждый раз
+        with: {path: ~/.cache/huggingface, key: whisper-large-v3-turbo}
       - uses: actions/cache@v4      # геймплей для залипалки — из релиза один раз
         with: {path: gameplay, key: gameplay-v1}
       - name: Нарезать и отправить в Telegram
