@@ -44,3 +44,6 @@ jobs:
           COUNT: ${{ github.event.inputs.count || github.event.client_payload.count || '5' }}
           LENGTH: ${{ github.event.inputs.length || github.event.client_payload.length || 'mid' }}
         run: python cut.py "$URL" "$COUNT" "$LENGTH"
+      - uses: actions/upload-artifact@v4   # копия клипов на сутки — проверить качество, если что-то не так
+        if: always()
+        with: {name: clips, path: out/clip_*.mp4, retention-days: 1, if-no-files-found: ignore}
