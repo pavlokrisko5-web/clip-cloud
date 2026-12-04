@@ -131,7 +131,7 @@ def hot_windows(loud, n, win=120) -> list[tuple[float, float]]:
 def transcribe(audio, windows) -> tuple[list[list], list[tuple]]:
     """Фразы [начало, конец, текст] и слова (начало, конец, слово) по отрезкам; процессор сервера, язык — сам."""
     from faster_whisper import WhisperModel
-    model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+    model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
     segs, words, lang = [], [], None
     for a, b in windows:
         out, info = model.transcribe(pcm(audio, a, b - a), language=lang, vad_filter=True, beam_size=1, word_timestamps=True)
@@ -244,7 +244,7 @@ def cues(words, t0, t1) -> list[tuple[float, float, str]]:
     ws = [(max(0.0, a - t0), min(t1, b) - t0, w) for a, b, w in words if b > t0 + 0.05 and a < t1 - 0.05]
     groups, cur = [], []
     for w in ws:
-        if cur and (len(cur) == 3 or w[0] - cur[-1][1] > 0.45 or cur[-1][2][-1:] in ".?!,"):
+        if cur and (len(cur) == 3 or len(" ".join(x[2] for x in cur)) + len(w[2]) > 17 or w[0] - cur[-1][1] > 0.45 or cur[-1][2][-1:] in ".?!,"):
             groups.append(cur)
             cur = []
         cur.append(w)
