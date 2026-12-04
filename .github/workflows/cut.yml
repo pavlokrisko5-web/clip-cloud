@@ -1,16 +1,19 @@
 name: Нарезка по ссылке
 
 on:
-  workflow_dispatch:          # вручную: GitHub → Actions → «Нарезка по ссылке» → Run workflow
+  workflow_dispatch:          # вручную: GitHub → Actions → «Нарезка по ссылке» → Run workflow (Twitch; YouTube — через бота)
     inputs:
       url: {description: "Ссылка на видео или запись Twitch", required: true}
       count: {description: "Сколько клипов", default: "5"}
       length: {description: "Длина: short (15–30 с), mid (30–60 с), long (до 90 с)", default: "mid"}
-  repository_dispatch:        # из Telegram: приёмник на планшете присылает ссылку сюда
+  repository_dispatch:        # из Telegram: бот на планшете присылает ссылку (YouTube — уже скачанное видео в релизе inbox)
     types: [cut]
 
 concurrency:
   group: cut-${{ github.event.inputs.url || github.event.client_payload.url }}
+
+permissions:
+  contents: write             # забрать и удалить видео из релиза inbox, скачать геймплей из релиза gameplay
 
 jobs:
   cut:
@@ -25,11 +28,17 @@ jobs:
       - run: pip install -q -r requirements.txt
       - uses: actions/cache@v4      # модель распознавания речи (~480 МБ) не качаем каждый раз
         with: {path: ~/.cache/huggingface, key: whisper-small}
+      - uses: actions/cache@v4      # геймплей для залипалки — из релиза один раз
+        with: {path: gameplay, key: gameplay-v1}
       - name: Нарезать и отправить в Telegram
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ASSET_ID: ${{ github.event.client_payload.asset_id }}
+          TITLE: ${{ github.event.client_payload.title }}
           URL: ${{ github.event.inputs.url || github.event.client_payload.url }}
           COUNT: ${{ github.event.inputs.count || github.event.client_payload.count || '5' }}
           LENGTH: ${{ github.event.inputs.length || github.event.client_payload.length || 'mid' }}
