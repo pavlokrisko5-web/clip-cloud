@@ -282,7 +282,11 @@ def hook_span(words, m) -> tuple[float, float] | None:
     """Тизер: реплика 1–4,5 с из глубины момента, по границам слов; время — от начала клипа. Не подошла — без тизера."""
     a, b = m["start"], m["end"]
     hs, he = m.get("hook") or (0.0, 0.0)
-    ws = [w for w in words if hs - 0.3 <= w[0] and w[1] <= he + 0.3 and a <= w[0] and w[1] <= b]
+    if 0 < he <= b - a + 1 and hs < a:  # Gemini дал время от начала момента, а не видео
+        hs, he = hs + a, he + a
+    ws = [w for w in words if hs - 0.3 <= w[0] and w[1] <= max(he, hs + 1.0) + 0.3 and a <= w[0] and w[1] <= b]
+    while ws and ws[-1][1] - ws[0][0] > 4.3:  # длинная реплика — только первые ~4 с
+        ws.pop()
     if not ws:
         return None
     s, e = ws[0][0] - 0.05, ws[-1][1] + 0.15
@@ -444,8 +448,8 @@ def main():
                            {"video": f"{clip};filename={name}.mp4"}) or {}
             if res.get("ok"):
                 done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000]})
-            print(f"клип {k}: {m['end'] - m['start']:.0f} с, {clip.stat().st_size / 2**20:.1f} МБ",
-                  "отправлен" if res.get("ok") else f"не отправлен: {res}", flush=True)
+            print(f"клип {k}: {m['end'] - m['start']:.0f} с, тизер {hook} (Gemini: {m.get('hook')} от {m['start']:.1f}), "
+                  f"{clip.stat().st_size / 2**20:.1f} МБ", "отправлен" if res.get("ok") else f"не отправлен: {res}\n{cap}", flush=True)
         save_result(title, url, done)
         print(f"Готово: {len(moments)} клипов из «{title[:60]}».")
     except Exception as e:  # noqa: BLE001 — сообщить в Telegram, что пошло не так
@@ -472,6 +476,8 @@ if __name__ == "__main__":
         assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (110.0, 112.9)}) == (9.95, 12.95)
         assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (101.0, 102.9)}) is None  # из первых 3 с — не тизер
         assert hook_span(ws, {"start": 100.0, "end": 130.0}) is None
+        assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (10.0, 12.9)}) == (9.95, 12.95)  # от начала момента
+        assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (110.0, 119.0)}) == (9.95, 13.95)  # длинная → ~4 с
         print("cut selftest ok")
     else:
         main()
