@@ -334,13 +334,18 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None):
         total = d + he - hs
     else:
         src, total = "[0:v]null[sv];[0:a]anull[sa];", d
+    # уникальность: каждый клип чуть по-своему приближен, сдвинут и подкрашен — не копия исходника и не близнец соседа
+    z, px, py = random.uniform(1.04, 1.1), random.uniform(0.2, 0.8), random.uniform(0.2, 0.8)
+    src += (f"[sv]crop=trunc(iw/{z:.3f}/2)*2:trunc(ih/{z:.3f}/2)*2:(iw-ow)*{px:.2f}:(ih-oh)*{py:.2f},"
+            f"eq=contrast={random.uniform(1.02, 1.07):.3f}:saturation={random.uniform(1.04, 1.14):.3f}:"
+            f"brightness={random.uniform(-0.02, 0.03):.3f}[sv2];")
     if game and layout == "split":
-        vf = (f"[sv]scale={W}:{MID}:force_original_aspect_ratio=increase,crop={W}:{MID},setsar=1,fps=30[t];"
+        vf = (f"[sv2]scale={W}:{MID}:force_original_aspect_ratio=increase,crop={W}:{MID},setsar=1,fps=30[t];"
               f"[1:v]scale={W}:{H - MID}:force_original_aspect_ratio=increase,crop={W}:{H - MID},setsar=1,fps=30[b];[t][b]vstack")
     elif layout == "full":
-        vf = f"[sv]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30"
+        vf = f"[sv2]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30"
     else:  # видео чуть крупнее кадра: края с чужими логотипами уходят за экран
-        vf = (f"[sv]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
+        vf = (f"[sv2]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
               f"[b]scale={round(W * 1.15)}:-2,crop={W}:ih*0.88,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
     vf = src + vf + (f",ass={pathlib.Path(subs).as_posix()}[v]" if subs else "[v]")
     vf += f";[sa]afade=t=in:d=0.03,afade=t=out:st={max(0.0, total - 0.06):.3f}:d=0.06[a]"
@@ -349,7 +354,7 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None):
         ff("-ss", f"{max(0.0, a):.3f}", "-t", f"{d:.3f}", "-i", part, *(["-i", game] if game else []),
            "-filter_complex", vf, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
            "-c:v", "libx264", "-preset", "veryfast", *q, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
-           "-movflags", "+faststart", out)
+           "-map_metadata", "-1", "-movflags", "+faststart", out)
         if out.stat().st_size < 49 * 2**20:
             return out
     return out
