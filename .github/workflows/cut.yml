@@ -5,7 +5,7 @@ on:
     inputs:
       url: {description: "Ссылка на видео или запись Twitch", required: true}
       count: {description: "Сколько клипов", default: "5"}
-      length: {description: "Длина: short (15–30 с), mid (30–60 с), long (до 90 с)", default: "mid"}
+      length: {description: "Длина: short (12–25 с), mid (20–40 с), long (до 90 с)", default: "mid"}
   repository_dispatch:        # из Telegram: бот на планшете присылает ссылку (YouTube — уже скачанное видео в релизе inbox)
     types: [cut]
 
@@ -37,6 +37,7 @@ jobs:
           REPO: ${{ github.repository }}
           ASSET_ID: ${{ github.event.client_payload.asset_id }}
           TITLE: ${{ github.event.client_payload.title }}
+          CHANNEL: ${{ github.event.client_payload.channel }}
           JOB_ID: ${{ github.event.client_payload.id }}
           LAYOUT: ${{ github.event.client_payload.layout }}
           SUBS: ${{ github.event.client_payload.subs }}
