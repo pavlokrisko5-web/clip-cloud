@@ -369,6 +369,23 @@ def telegram(method, data, files=None):
     return json.loads(r.stdout or "{}")
 
 
+def keep_for_posting(clip, name) -> dict:
+    """Копия клипа в релиз «posts» — по этой ссылке планшет публикует в TikTok (Zernio) и потом удаляет.
+    Сбой — пусто: клип придёт на ручную публикацию."""
+    try:
+        try:
+            rid = json.loads(gh(f"{API}/tags/posts"))["id"]
+        except RuntimeError:  # 404 — релиза ещё нет
+            rid = json.loads(gh("-X", "POST", "-d", json.dumps({"tag_name": "posts", "name": "posts", "prerelease": True,
+                                                                  "body": "Клипы в очереди на публикацию — удаляются после выхода."}), API))["id"]
+        a = json.loads(gh("-X", "POST", "-H", "Content-Type: video/mp4", "--data-binary", f"@{clip}",
+                          f"https://uploads.github.com/repos/{os.environ.get('REPO', '')}/releases/{rid}/assets?name={name}"))
+        return {"url": a["browser_download_url"], "asset": a["id"]}
+    except (RuntimeError, ValueError, KeyError) as e:
+        print("  копия для автопубликации не сохранена:", e, flush=True)
+        return {}
+
+
 def save_result(title, url, clips):
     """«Мои нарезки» в боте: results/<JOB_ID>.json в репозитории — название и file_id клипов (переслать мгновенно)."""
     job = re.sub(r"\W", "", os.environ.get("JOB_ID", ""))
@@ -447,7 +464,9 @@ def main():
             res = telegram("sendVideo", {"chat_id": chat, "caption": cap[:1000], "supports_streaming": "true", **reply},
                            {"video": f"{clip};filename={name}.mp4"}) or {}
             if res.get("ok"):
-                done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000]})
+                job = re.sub(r"\W", "", os.environ.get("JOB_ID", "")) or str(int(time.time()))
+                done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000],
+                             **keep_for_posting(clip, f"{job}_{k:02d}.mp4")})
             print(f"клип {k}: {m['end'] - m['start']:.0f} с, тизер {hook} (Gemini: {m.get('hook')} от {m['start']:.1f}), "
                   f"{clip.stat().st_size / 2**20:.1f} МБ", "отправлен" if res.get("ok") else f"не отправлен: {res}\n{cap}", flush=True)
         save_result(title, url, done)
