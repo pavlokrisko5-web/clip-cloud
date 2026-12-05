@@ -290,7 +290,7 @@ def hook_span(words, m) -> tuple[float, float] | None:
     if not ws:
         return None
     s, e = ws[0][0] - 0.05, ws[-1][1] + 0.15
-    return (round(s - a, 3), round(e - a, 3)) if 1.0 <= e - s <= 4.5 and s - a >= 3 else None
+    return (round(float(s - a), 3), round(float(e - a), 3)) if 1.0 <= e - s <= 4.5 and s - a >= 3 else None
 
 
 TRANSLIT = str.maketrans({"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z",
