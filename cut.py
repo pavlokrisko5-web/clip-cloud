@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 
 OUT = pathlib.Path("out")
-LENGTHS = {"short": (15, 30), "mid": (30, 60), "long": (55, 90)}
+LENGTHS = {"short": (12, 25), "mid": (20, 40), "long": (55, 90)}  # короче — больше досматривают до конца
 W, H, MID = 1080, 1920, 960  # кадр 9:16; верх — видео, низ — залипалка, субтитры на стыке
 # Геймплей CC BY (YouTube не пускает серверы GitHub, поэтому 720p-копии лежат в релизе «gameplay» репозитория,
 # в Actions кэшируются в gameplay/): (файл в релизе, автор)
@@ -178,24 +178,30 @@ def pick(segs, loud, n, lmin, lmax, title) -> list[dict]:
                          "(шутка, реакция, вывод, неожиданность), понятно без остального видео. Начало и конец — на границах "
                          "реплик из списка; моменты не пересекаются; отрезки расшифровки могут идти с пропусками — момент "
                          "целиком внутри одного куска.\n"
-                         "Упаковка для нового канала (цель — охват и подписки; зритель НЕ видел исходник, его и канал не упоминай), "
-                         "на языке видео:\n"
-                         "title — до 60 знаков, понятно с первого прочтения: кто/что конкретно и что происходит + интрига "
-                         "(«Залезли в заброшенное метро — и нас поймала охрана»); без дат, номеров, КАПСА; 1 эмодзи в конце можно;\n"
-                         "description — 2-3 коротких предложения: в чём ситуация и почему досмотреть; последнее — вопрос зрителю "
-                         "для комментариев; без ссылок;\n"
-                         "tags — 6-8 хэштегов без #: 2-3 широких популярных по теме, 3-4 точных (места, игры, люди, предметы, "
-                         "по которым ищут; не глаголы), 1 про формат (интересное, жиза); только про то, что есть в клипе.\n"
-                         'Ответ — JSON-массив [{"start": секунды, "end": секунды, "title": "...", "description": "...", '
-                         '"tags": [...], "score": 1-10}].\n' + lines)
+                         "Зрители листают за 1 секунду, поэтому у каждого момента — тизер: hook_start/hook_end — самая сильная "
+                         "реплика момента на 1-3 секунды (кульминация, шок, смешная реакция), НЕ из его первых 3 секунд; её покажем "
+                         "в самом начале клипа, потом момент с начала. hook_text — надпись на первые 2 секунды: до 40 знаков, "
+                         "интрига или вопрос по сути момента («Что охрана нашла в бункере?»), без лжи.\n"
+                         "Упаковка для нового канала (цель — охват и подписки; зритель НЕ видел исходник, его, канал и автора "
+                         "не упоминай), на языке видео:\n"
+                         "title — до 60 знаков, начинается с фразы, которую люди вбивают в поиск (место, явление, предмет), "
+                         "дальше интрига («Заброшенное метро: нас поймала охрана»); без дат, номеров, КАПСА; 1 эмодзи в конце можно;\n"
+                         "description — 2-3 коротких живых предложения: что происходит и почему досмотреть, естественно вплети 2-3 "
+                         "поисковые фразы по теме; без вопросов зрителю, без призывов лайкать/подписаться, без ссылок;\n"
+                         "tags — 3-5 хэштегов без #, только узкие по теме клипа (места, явления, предметы, сообщество: "
+                         "дигерство, чернобыль, заброшки); НЕ общие (fyp, рекомендации, viral, тренды) и НЕ имена каналов/авторов.\n"
+                         'Ответ — JSON-массив [{"start": секунды, "end": секунды, "hook_start": секунды, "hook_end": секунды, '
+                         '"hook_text": "...", "title": "...", "description": "...", "tags": [...], "score": 1-10}].\n' + lines)
             out = []
             for m in sorted(res if isinstance(res, list) else [], key=lambda m: -float(m.get("score") or 0)):
                 a, b = snap(segs, float(m["start"]), "start"), snap(segs, float(m["end"]), "end")
                 if lmin * 0.7 <= b - a <= lmax * 1.3 and all(b <= o["start"] or a >= o["end"] for o in out):
                     tags = dict.fromkeys(re.sub(r"\W", "", str(t)).lower() for t in (m.get("tags") or [])[:8])
+                    num = lambda k: float(m.get(k) or 0)  # noqa: E731
                     out.append({"start": a - 0.15, "end": b + 0.3, "title": str(m.get("title") or "").strip()[:70],
                                 "desc": re.sub(r"https?://\S+", "", str(m.get("description") or "")).strip()[:400],
-                                "tags": [t for t in tags if t]})
+                                "tags": [t for t in tags if t], "hook": (num("hook_start"), num("hook_end")),
+                                "hook_text": str(m.get("hook_text") or "").strip()[:60]})
                 if len(out) >= n:
                     break
             if out:
@@ -272,37 +278,73 @@ def cues(words, t0, t1, hl="&H00E5FF&") -> list[tuple[float, float, str]]:
     return [c for c in out if c[1] - c[0] >= 0.04]
 
 
-def make_ass(cs, path, y):
+def hook_span(words, m) -> tuple[float, float] | None:
+    """Тизер: реплика 1–4,5 с из глубины момента, по границам слов; время — от начала клипа. Не подошла — без тизера."""
+    a, b = m["start"], m["end"]
+    hs, he = m.get("hook") or (0.0, 0.0)
+    ws = [w for w in words if hs - 0.3 <= w[0] and w[1] <= he + 0.3 and a <= w[0] and w[1] <= b]
+    if not ws:
+        return None
+    s, e = ws[0][0] - 0.05, ws[-1][1] + 0.15
+    return (round(s - a, 3), round(e - a, 3)) if 1.0 <= e - s <= 4.5 and s - a >= 3 else None
+
+
+TRANSLIT = str.maketrans({"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z",
+                          "и": "i", "й": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r",
+                          "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sch",
+                          "ы": "y", "э": "e", "ю": "yu", "я": "ya", "ь": "", "ъ": "", "і": "i", "ї": "i", "є": "e"})
+GENERIC = {"recommendations", "рекомендации", "реки", "рек", "viral", "вирусное", "тренды", "тренд", "trending", "xyzbca"}
+
+
+def clean_tags(tags, who="") -> list[str]:
+    """3–5 узких хэштегов: без пустых общих (#fyp) и без имени канала-исходника — оно уводит зрителя к оригиналу."""
+    names = {n for n in (re.sub(r"\W", "", x).lower() for x in [who, *re.split(r"[\s|/,.-]+", who)]) if len(n) >= 4}
+    return [t for t in tags if t not in GENERIC and not t.startswith(("fyp", "foryou"))
+            and not any(n in t.translate(TRANSLIT) or n in t for n in names)][:5]
+
+
+def make_ass(cs, path, y, hook_text=""):
     t = lambda s: f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:05.2f}"  # noqa: E731
+    top = f"Dialogue: 1,{t(0)},{t(2.2)},T,{{\\pos(540,330)\\fad(0,250)}}{hook_text}\n" if hook_text else ""  # крючок с 1-го кадра
     path.write_text("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n\n[V4+ Styles]\n"
                     "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, "
                     "Shadow, Alignment, MarginL, MarginR, MarginV\n"
-                    "Style: S,DejaVu Sans,82,&H00FFFFFF,&H00000000,&H80000000,-1,1,7,3,5,60,60,0\n\n[Events]\n"
-                    "Format: Layer, Start, End, Style, Text\n" +
+                    "Style: S,DejaVu Sans,82,&H00FFFFFF,&H00000000,&H80000000,-1,1,7,3,5,60,60,0\n"
+                    "Style: T,DejaVu Sans,64,&H00FFFFFF,&H40000000,&H00000000,-1,3,14,0,5,90,90,0\n\n[Events]\n"  # 3 — плашка цвета обводки
+                    "Format: Layer, Start, End, Style, Text\n" + top +
                     "".join(f"Dialogue: 0,{t(a)},{t(b)},S,{{\\pos(540,{y})}}{x}\n" for a, b, x in cs), encoding="utf-8")
 
 
 SUB_Y = {"split": MID, "blur": 1500, "full": 1400}  # где субтитры в каждом дизайне
 
 
-def cut_clip(part, a, d, out, subs=None, game=None, layout="split"):
+def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None):
     """9:16. split: верх — видео, низ — геймплей, субтитры на стыке; blur: видео целиком на размытом фоне;
-    full: видео на весь экран (обрезка по центру). split без геймплея — как blur. Влезает в лимит Telegram 50 МБ."""
+    full: видео на весь экран (обрезка по центру). split без геймплея — как blur. Влезает в лимит Telegram 50 МБ.
+    hook=(начало, конец) от начала момента: эта реплика идёт первой (тизер), потом момент с начала."""
+    if hook:
+        hs, he = hook
+        src = (f"[0:v]split[h0][m0];[h0]trim={hs:.3f}:{he:.3f},setpts=PTS-STARTPTS[h1];[m0]trim=0:{d:.3f},setpts=PTS-STARTPTS[m1];"
+               f"[0:a]asplit[ha][ma];[ha]atrim={hs:.3f}:{he:.3f},asetpts=PTS-STARTPTS[ha1];"
+               f"[ma]atrim=0:{d:.3f},asetpts=PTS-STARTPTS[ma1];[h1][ha1][m1][ma1]concat=n=2:v=1:a=1[sv][sa];")
+        total = d + he - hs
+    else:
+        src, total = "[0:v]null[sv];[0:a]anull[sa];", d
     if game and layout == "split":
-        vf = (f"[0:v]scale={W}:{MID}:force_original_aspect_ratio=increase,crop={W}:{MID},setsar=1,fps=30[t];"
+        vf = (f"[sv]scale={W}:{MID}:force_original_aspect_ratio=increase,crop={W}:{MID},setsar=1,fps=30[t];"
               f"[1:v]scale={W}:{H - MID}:force_original_aspect_ratio=increase,crop={W}:{H - MID},setsar=1,fps=30[b];[t][b]vstack")
     elif layout == "full":
-        vf = f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30"
-    else:
-        vf = (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
-              f"[b]scale={W}:-2,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
-    vf += f",ass={pathlib.Path(subs).as_posix()}[v]" if subs else "[v]"
+        vf = f"[sv]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30"
+    else:  # видео чуть крупнее кадра: края с чужими логотипами уходят за экран
+        vf = (f"[sv]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
+              f"[b]scale={round(W * 1.15)}:-2,crop={W}:ih*0.88,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
+    vf = src + vf + (f",ass={pathlib.Path(subs).as_posix()}[v]" if subs else "[v]")
+    vf += f";[sa]afade=t=in:d=0.03,afade=t=out:st={max(0.0, total - 0.06):.3f}:d=0.06[a]"
     for rate in ("5M", "3M", "1.6M"):  # потолок 5 Мбит/с: минутный клип ≈ 38 МБ — сразу в лимит
         q = ["-crf", "21", "-maxrate", rate, "-bufsize", rate]
         ff("-ss", f"{max(0.0, a):.3f}", "-t", f"{d:.3f}", "-i", part, *(["-i", game] if game else []),
-           "-filter_complex", vf, "-map", "[v]", "-map", "0:a:0?", "-t", f"{d:.3f}",
-           "-c:v", "libx264", "-preset", "veryfast", *q, "-pix_fmt", "yuv420p",
-           "-af", f"afade=t=in:d=0.03,afade=t=out:st={max(0.0, d - 0.06):.3f}:d=0.06", "-c:a", "aac", "-b:a", "160k",
+           "-filter_complex", vf, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
+           "-c:v", "libx264", "-preset", "veryfast", *q, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
            "-movflags", "+faststart", out)
         if out.stat().st_size < 49 * 2**20:
             return out
@@ -352,7 +394,7 @@ def main():
         if aid := os.environ.get("ASSET_ID"):  # YouTube: видео скачал планшет и выложил в релиз inbox
             audio = asset(aid, OUT / "source.mp4")
             gh("-X", "DELETE", f"{API}/assets/{aid}")  # забрали — из релиза сразу убираем
-            info = {"title": os.environ.get("TITLE"), "webpage_url": url}
+            info = {"title": os.environ.get("TITLE"), "channel": os.environ.get("CHANNEL"), "webpage_url": url}
         else:
             audio, info = fetch_audio(url)
         title, who = info.get("title") or "видео", info.get("channel") or info.get("uploader") or ""
@@ -373,20 +415,33 @@ def main():
             else:
                 part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
                 start = part_start(part, audio, max(0.0, m["start"] - 6))
+            first = next((w[0] for w in words if m["start"] - 0.2 <= w[0] <= m["start"] + 1.5), None)
+            if first is not None:  # первый кадр — сразу первое слово, без вдоха и паузы
+                m["start"] = max(0.0, first - 0.05)
             d = m["end"] - m["start"]
-            game = fetch_gameplay(k, d, kind)[0] if layout == "split" else None
-            subs = OUT / "subs.ass" if hl else None
+            hook = hook_span(words, m)
+            teaser = hook[1] - hook[0] if hook else 0.0
+            game = fetch_gameplay(k, d + teaser, kind)[0] if layout == "split" else None
+            hook_text = re.sub(r"[{}\\]", "", m.get("hook_text", ""))
+            subs = OUT / "subs.ass" if hl or hook_text else None
             if subs:
-                make_ass(cues(words, m["start"], m["end"], hl), subs, SUB_Y["split" if game else layout if layout == "full" else "blur"])
-            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, layout)
+                cs = []
+                if hl and hook:  # субтитры тизера, затем всего момента со сдвигом
+                    cs = [(a, min(b, teaser), x) for a, b, x in cues(words, m["start"] + hook[0], m["start"] + hook[1], hl)]
+                cs += [(a + teaser, b + teaser, x) for a, b, x in cues(words, m["start"], m["end"], hl)] if hl else []
+                make_ass(cs, subs, SUB_Y["split" if game else layout if layout == "full" else "blur"], hook_text)
+            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, layout, hook)
             if part != audio:
                 part.unlink(missing_ok=True)
             if game:
                 game.unlink(missing_ok=True)
-            tags = " ".join("#" + t for t in dict.fromkeys(["рекомендации", *m.get("tags", [])]))  # без ссылок на исходник
-            cap = f"{m['title']}\n\n{tags}"  # в чат — только видео, название и хэштеги
+            tags = " ".join("#" + t for t in clean_tags(m.get("tags", []), who))
+            head_line = m["title"] + (f" (часть {k})" if len(moments) > 1 else "")  # серия: смотрят следующую часть
+            # A/B: нечётные клипы — с описанием для поиска, чётные — коротко; через 10 дней сравнить в аналитике TikTok
+            cap = f"{head_line}\n\n{m['desc']}\n\n{tags}" if k % 2 and m.get("desc") else f"{head_line}\n\n{tags}"
+            name = re.sub(r"\W+", "-", m["title"].lower()).strip("-")[:60] or f"clip-{k}"  # TikTok читает и имя файла
             res = telegram("sendVideo", {"chat_id": chat, "caption": cap[:1000], "supports_streaming": "true", **reply},
-                           {"video": clip}) or {}
+                           {"video": f"{clip};filename={name}.mp4"}) or {}
             if res.get("ok"):
                 done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000]})
             print(f"клип {k}: {m['end'] - m['start']:.0f} с, {clip.stat().st_size / 2**20:.1f} МБ",
@@ -411,6 +466,12 @@ if __name__ == "__main__":
         assert [round(c[0], 1) for c in cs] == [0.0, 0.3, 0.7, 2.0] and cs[0][2].startswith("{\\c&H00E5FF&}РАЗ"), cs
         assert all(cs[i][1] <= cs[i + 1][0] for i in range(len(cs) - 1)), cs  # надписи не накладываются — не дёргаются
         assert cs[1][1] == cs[2][0], cs  # пауза 0,1 с между группами не мигает
+        assert clean_tags(["дигерство", "креосан", "fypシ", "рекомендации", "kreosanlive", "припять", "чаэс", "заброшки",
+                           "бункер"], "Kreosan") == ["дигерство", "припять", "чаэс", "заброшки", "бункер"]
+        ws = [(100.0 + i, 100.0 + i + 0.8, f"w{i}") for i in range(30)]
+        assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (110.0, 112.9)}) == (9.95, 12.95)
+        assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (101.0, 102.9)}) is None  # из первых 3 с — не тизер
+        assert hook_span(ws, {"start": 100.0, "end": 130.0}) is None
         print("cut selftest ok")
     else:
         main()
