@@ -146,9 +146,11 @@ def transcribe(audio, windows) -> tuple[list[list], list[tuple]]:
     return segs, words
 
 
-def gemini(prompt) -> object:
+def gemini(prompt, images=()) -> object:
+    """Ответ Gemini как JSON; images — JPEG-кадры (байты), если нейросеть должна посмотреть на картинку."""
     key = os.environ.get("GEMINI_KEY", "")
-    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
+    parts = [{"text": prompt}] + [{"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(b).decode()}} for b in images]
+    body = json.dumps({"contents": [{"parts": parts}],
                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}}).encode()
     for attempt in range(8):
         req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{MODELS[attempt % len(MODELS)]}"
@@ -178,15 +180,23 @@ def snap(segs, t, edge):
     return min(pts, key=lambda p: abs(p - t)) if pts else t
 
 
-def pick(segs, loud, n, lmin, lmax, title) -> list[dict]:
-    """Gemini выбирает законченные истории с цепляющим началом; без ключа или при сбое — громкость + плотность речи."""
+def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
+    """Gemini выбирает законченные истории с цепляющим началом; без ключа или при сбое — громкость + плотность речи.
+    skip — отрезки (начало, конец), уже нарезанные из этого видео (продолжение хита): их не берём."""
+    free = lambda a, b: all(b <= s or a >= e for s, e in skip)  # noqa: E731
     if os.environ.get("GEMINI_KEY"):
         try:
             lines = "\n".join(f"[{s[0]:.1f}-{s[1]:.1f}] {s[2]}" for s in segs)[:150_000]
-            learn = str(event_meta().get("learn") or "").strip()[:3000]  # бот присылает, что зашло и что нет в нашем TikTok
+            meta = event_meta()
+            learn = str(meta.get("learn") or "").strip()[:3000]  # бот присылает, что зашло и что нет в нашем TikTok
             learn = (f"Статистика нашего канала в TikTok — учись на ней (заголовок, просмотры, сколько зрителей осталось "
                      f"к 3-й секунде):\n{learn}\nВыбирай моменты, темы и заголовки, похожие на то, что зашло; избегай "
                      "похожего на то, что не зашло.\n") if learn else ""
+            used = [str(t)[:80] for t in (meta.get("used") or [])][:12]
+            if skip or used:  # продолжение хита: зрители ждут новых моментов, а не повторов
+                learn += ("Из этого видео уже вышли клипы: " + "; ".join(f"«{t}»" for t in used) + ". Выбери ДРУГИЕ моменты"
+                          + (", не пересекающиеся с отрезками " + ", ".join(f"{s:.0f}-{e:.0f}" for s, e in skip) + " с" if skip else "")
+                          + ".\n")
             res = gemini(f"Ты монтажёр вертикальных клипов (TikTok, Shorts). Видео: {title}.\n"
                          f"Выбери до {n} лучших моментов длиной {lmin}-{lmax} секунд. Каждый — законченная мини-история: "
                          "первые 3 секунды цепляют (вопрос, спор, странное заявление, начало действия), есть развязка "
@@ -204,20 +214,29 @@ def pick(segs, loud, n, lmin, lmax, title) -> list[dict]:
                          "description — 2-3 коротких живых предложения: что происходит и почему досмотреть, естественно вплети 2-3 "
                          "поисковые фразы по теме; без вопросов зрителю, без призывов лайкать/подписаться, без ссылок;\n"
                          "tags — 3-5 хэштегов без #, только узкие по теме клипа (места, явления, предметы, сообщество: "
-                         "дигерство, чернобыль, заброшки); НЕ общие (fyp, рекомендации, viral, тренды) и НЕ имена каналов/авторов.\n"
+                         "дигерство, чернобыль, заброшки); НЕ общие (fyp, рекомендации, viral, тренды) и НЕ имена каналов/авторов;\n"
+                         "facts — 1-2 плашки-контекста до 45 знаков для зрителя, который не видел видео: где это, кто они, чем "
+                         "опасно или необычно («Припять, 3 км от ЧАЭС»). Только то, что прямо есть в расшифровке или названии "
+                         "видео, без выдумок и без имён каналов/авторов; нечего сказать — [];\n"
+                         "score — честный прогноз, как зайдёт в TikTok: 9-10 — возможный хит, 7-8 — сильный, 5-6 — средний, "
+                         "1-4 — слабый (начало не цепляет или нет развязки). Не завышай: слабые мы не публикуем.\n"
                          + learn +
                          'Ответ — JSON-массив [{"start": секунды, "end": секунды, "hook_start": секунды, "hook_end": секунды, '
-                         '"hook_text": "...", "title": "...", "description": "...", "tags": [...], "score": 1-10}].\n' + lines)
+                         '"hook_text": "...", "title": "...", "description": "...", "tags": [...], "facts": [...], "score": 1-10}].\n'
+                         + lines)
             out = []
             for m in sorted(res if isinstance(res, list) else [], key=lambda m: -float(m.get("score") or 0)):
                 a, b = snap(segs, float(m["start"]), "start"), snap(segs, float(m["end"]), "end")
-                if lmin * 0.7 <= b - a <= lmax * 1.3 and all(b <= o["start"] or a >= o["end"] for o in out):
+                if lmin * 0.7 <= b - a <= lmax * 1.3 and free(a, b) and all(b <= o["start"] or a >= o["end"] for o in out):
                     tags = dict.fromkeys(re.sub(r"\W", "", str(t)).lower() for t in (m.get("tags") or [])[:8])
                     num = lambda k: float(m.get(k) or 0)  # noqa: E731
+                    facts = [re.sub(r"[{}\\]", "", str(f)).strip()[:60] for f in (m.get("facts") or [])[:2]
+                             if isinstance(m.get("facts"), list)]
                     out.append({"start": a - 0.15, "end": b + 0.3, "title": str(m.get("title") or "").strip()[:70],
                                 "desc": re.sub(r"https?://\S+", "", str(m.get("description") or "")).strip()[:400],
                                 "tags": [t for t in tags if t], "hook": (num("hook_start"), num("hook_end")),
-                                "hook_text": str(m.get("hook_text") or "").strip()[:60]})
+                                "hook_text": str(m.get("hook_text") or "").strip()[:60], "facts": [f for f in facts if f],
+                                "rating": max(1.0, min(10.0, num("score"))) if m.get("score") else None})
                 if len(out) >= n:
                     break
             if out:
@@ -236,7 +255,7 @@ def pick(segs, loud, n, lmin, lmax, title) -> list[dict]:
                 cands.append({"start": a - 0.15, "end": b + 0.3, "score": score, "title": segs[i][2][:60]})
     out = []
     for c in sorted(cands, key=lambda c: -c["score"]):
-        if all(c["end"] <= o["start"] or c["start"] >= o["end"] for o in out):
+        if free(c["start"], c["end"]) and all(c["end"] <= o["start"] or c["start"] >= o["end"] for o in out):
             out.append(c)
         if len(out) >= n:
             break
@@ -309,6 +328,34 @@ def hook_span(words, m) -> tuple[float, float] | None:
     return (round(float(s - a), 3), round(float(e - a), 3)) if 1.0 <= e - s <= 4.5 and s - a >= 3 else None
 
 
+HOOKS = ("teaser", "frame", "cold")  # A/B/C начала, по очереди: тизер-реплика / тизер-кадр по картинке / сразу с начала
+
+
+def frame_hook(part, m, offset, words) -> tuple[float, float] | None:
+    """Тизер по картинке: 6 кадров из глубины момента → Gemini выбирает тот, что остановит листающего; с него ~2 с
+    (до конца слова). offset — где в файле part начинается видео. Не вышло — None (будет обычный тизер)."""
+    a, b = m["start"], m["end"]
+    if b - a < 9 or not os.environ.get("GEMINI_KEY"):
+        return None
+    ts = [a + 3.5 + (b - a - 5) * i / 5 for i in range(6)]
+    try:
+        imgs = []
+        for i, t in enumerate(ts):
+            f = OUT / f"frame{i}.jpg"
+            ff("-ss", f"{max(0.0, t - offset):.2f}", "-i", part, "-frames:v", "1", "-vf", "scale=360:-2", f)
+            imgs.append(f.read_bytes())
+        res = gemini("Это 6 кадров одного момента видео по порядку (номера 0-5). Какой кадр сильнее всего остановит "
+                     "человека, листающего TikTok, если показать его первым: действие, находка, эмоция, необычное место? "
+                     'Ответ — JSON {"frame": номер}.', imgs)
+        t = ts[max(0, min(5, int(res["frame"])))]
+    except Exception as e:  # noqa: BLE001
+        print("  кадр для тизера не выбран:", type(e).__name__, flush=True)
+        return None
+    s = next((w[0] - 0.05 for w in words if t - 0.1 <= w[0] <= t + 0.8), t)  # с начала ближайшего слова
+    e = min(next((w[1] + 0.15 for w in words if w[1] >= s + 1.8), s + 2.2), s + 3.0, b)
+    return (round(s - a, 3), round(e - a, 3)) if e - s >= 1.0 else None
+
+
 TRANSLIT = str.maketrans({"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z",
                           "и": "i", "й": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r",
                           "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sch",
@@ -323,14 +370,18 @@ def clean_tags(tags, who="") -> list[str]:
             and not any(n in t.translate(TRANSLIT) or n in t for n in names)][:5]
 
 
-def make_ass(cs, path, y, hook_text="", hook_y=330):
+def make_ass(cs, path, y, hook_text="", hook_y=330, facts=()):
+    """Субтитры cs, крупный вопрос-крючок с первого кадра и плашки контекста facts=[(начало, конец, текст)] — там же,
+    где крючок (под вкладками TikTok или под баннером)."""
     t = lambda s: f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:05.2f}"  # noqa: E731
-    top = f"Dialogue: 1,{t(0)},{t(2.2)},T,{{\\pos(540,{hook_y})\\fad(0,250)}}{hook_text}\n" if hook_text else ""  # крючок с 1-го кадра
+    top = f"Dialogue: 1,{t(0)},{t(2.5)},T,{{\\pos(540,{hook_y})\\fad(0,250)}}{hook_text}\n" if hook_text else ""  # крючок с 1-го кадра
+    top += "".join(f"Dialogue: 1,{t(a)},{t(b)},F,{{\\pos(540,{hook_y})\\fad(200,200)}}{x}\n" for a, b, x in facts)
     path.write_text("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n\n[V4+ Styles]\n"
                     "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, "
                     "Shadow, Alignment, MarginL, MarginR, MarginV\n"
                     "Style: S,DejaVu Sans,82,&H00FFFFFF,&H00000000,&H80000000,-1,1,7,3,5,60,60,0\n"
-                    "Style: T,DejaVu Sans,64,&H00FFFFFF,&H40000000,&H00000000,-1,3,14,0,5,90,90,0\n\n[Events]\n"  # 3 — плашка цвета обводки
+                    "Style: T,DejaVu Sans,76,&H00FFFFFF,&H40000000,&H00000000,-1,3,14,0,5,90,90,0\n"  # 3 — плашка цвета обводки
+                    "Style: F,DejaVu Sans,48,&H00FFFFFF,&H60000000,&H00000000,-1,3,12,0,5,90,90,0\n\n[Events]\n"
                     "Format: Layer, Start, End, Style, Text\n" + top +
                     "".join(f"Dialogue: 0,{t(a)},{t(b)},S,{{\\pos(540,{y})}}{x}\n" for a, b, x in cs), encoding="utf-8")
 
@@ -540,9 +591,12 @@ def main():
         total = dur(audio)
         print(f"Режу «{title[:80]}» ({total / 60:.0f} мин): ищу лучшие моменты…")
         loud = loudness(audio)
-        windows = [(0.0, total)] if total <= 600 else hot_windows(loud, n)
+        meta = event_meta()  # продолжение хита: уже нарезанные отрезки и с какой части продолжать нумерацию
+        skip = [(float(s), float(e)) for s, e in (meta.get("skip") or [])][:40]
+        part0 = int(meta.get("part0") or 0)
+        windows = [(0.0, total)] if total <= 600 else hot_windows(loud, n + len(skip) // 2)  # с запасом: часть занята
         segs, words = transcribe(audio, windows)
-        moments = pick(segs, loud, n, lmin, lmax, f"{title} — {who}")
+        moments = pick(segs, loud, n, lmin, lmax, f"{title} — {who}", skip)
         if not moments:
             return say("😕 Не нашёл подходящих моментов с речью в этом видео.")
         head = telegram("sendMessage", {"chat_id": chat, "text": f"📁 {title[:200]}"}) or {}  # «папка»: клипы — ответами на неё
@@ -558,21 +612,31 @@ def main():
             if first is not None:  # первый кадр — сразу первое слово, без вдоха и паузы
                 m["start"] = max(0.0, first - 0.05)
             d = m["end"] - m["start"]
-            hook = hook_span(words, m)
+            variant = HOOKS[k % len(HOOKS)]  # эксперимент: бот сравнит просмотры и удержание по вариантам начала
+            hook = frame_hook(part, m, start, words) if variant == "frame" else None
+            if variant == "teaser" or (variant == "frame" and not hook):
+                hook, variant = hook_span(words, m), "teaser"
+            variant = variant if hook or variant == "cold" else "cold"  # тизер не нашёлся — по факту начало «сразу»
             teaser = hook[1] - hook[0] if hook else 0.0
-            game = fetch_gameplay(k, d + teaser, kind)[0] if layout == "split" else None
+            # эксперимент: половина клипов без геймплея снизу (размытый фон) — TikTok может считать сплит низким качеством
+            lay = "blur" if layout == "split" and k % 4 in (0, 3) else layout
+            game = fetch_gameplay(k, d + teaser, kind)[0] if lay == "split" else None
+            lay = "blur" if lay == "split" and not game else lay  # геймплей не скачался — по факту размытый фон
             hook_text = re.sub(r"[{}\\]", "", m.get("hook_text", ""))
-            subs = OUT / "subs.ass" if hl or hook_text else None
+            total_k, facts = d + teaser, m.get("facts") or []
+            plates = [(3.0, 6.5, facts[0])] if facts else []  # контекст после крючка; второй — во второй половине
+            plates += [(round(total_k * 0.62, 2), round(total_k * 0.62 + 3.5, 2), facts[1])] if len(facts) > 1 and total_k >= 20 else []
+            subs = OUT / "subs.ass" if hl or hook_text or plates else None
             if subs:
                 cs = []
                 if hl and hook:  # субтитры тизера, затем всего момента со сдвигом
                     cs = [(a, min(b, teaser), x) for a, b, x in cues(words, m["start"] + hook[0], m["start"] + hook[1], hl)]
                 cs += [(a + teaser, b + teaser, x) for a, b, x in cues(words, m["start"], m["end"], hl)] if hl else []
-                make_ass(cs, subs, SUB_Y["split" if game else layout if layout == "full" else "blur"], hook_text,
-                         BANNER_TOP + banner["h"] + 80 if banner and banner["when"] == "all" else 330)  # крючок под баннером
+                make_ass(cs, subs, SUB_Y["split" if game else lay if lay == "full" else "blur"], hook_text,
+                         BANNER_TOP + banner["h"] + 80 if banner and banner["when"] == "all" else 330, plates)  # крючок под баннером
             if banner:
                 banner["at"] = banner_at(words, m, teaser, d + teaser)
-            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, layout, hook, banner)
+            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, lay, hook, banner)
             if part != audio:
                 part.unlink(missing_ok=True)
             if game:
@@ -580,7 +644,7 @@ def main():
             tags = " ".join("#" + t for t in clean_tags(m.get("tags", []), who))
             if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower():
                 tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
-            head_line = m["title"] + (f" (часть {k})" if len(moments) > 1 else "")  # серия: смотрят следующую часть
+            head_line = m["title"] + (f" (часть {k + part0})" if len(moments) > 1 or part0 else "")  # серия: смотрят следующую часть
             # A/B: нечётные клипы — с описанием для поиска, чётные — коротко; через 10 дней сравнить в аналитике TikTok
             cap = f"{head_line}\n\n{m['desc']}\n\n{tags}" if k % 2 and m.get("desc") else f"{head_line}\n\n{tags}"
             name = re.sub(r"\W+", "-", m["title"].lower()).strip("-")[:60] or f"clip-{k}"  # TikTok читает и имя файла
@@ -588,10 +652,14 @@ def main():
                            {"video": f"{clip};filename={name}.mp4"}) or {}
             if res.get("ok"):
                 job = re.sub(r"\W", "", os.environ.get("JOB_ID", "")) or str(int(time.time()))
+                # span — продолжение хита не возьмёт тот же отрезок; hook/layout/rating — бот сравнит варианты по просмотрам
                 done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000],
+                             "span": [round(m["start"], 1), round(m["end"], 1)], "hook": variant, "layout": lay,
+                             **({"rating": m["rating"]} if m.get("rating") else {}),
                              **({"banner": spec.get("name", "")} if banner else {}),
                              **keep_for_posting(clip, f"{job}_{k:02d}.mp4")})
-            print(f"клип {k}: {m['end'] - m['start']:.0f} с, тизер {hook} (Gemini: {m.get('hook')} от {m['start']:.1f}), "
+            print(f"клип {k}: {m['end'] - m['start']:.0f} с, начало {variant}, {lay}, оценка {m.get('rating')}, "
+                  f"плашки {len(plates)}, тизер {hook} (Gemini: {m.get('hook')} от {m['start']:.1f}), "
                   f"{clip.stat().st_size / 2**20:.1f} МБ", "отправлен" if res.get("ok") else f"не отправлен: {res}\n{cap}", flush=True)
         save_result(title, url, done)
         print(f"Готово: {len(moments)} клипов из «{title[:60]}».")
@@ -608,6 +676,8 @@ if __name__ == "__main__":
         segs = [[i * 5.0, i * 5 + 4.5, f"фраза {i}"] for i in range(30)]
         ms = pick(segs, [-30.0] * 150, 3, 15, 30, "тест")
         assert ms and all(14 <= m["end"] - m["start"] <= 31 for m in ms), ms
+        more = pick(segs, [-30.0] * 150, 3, 15, 30, "тест", [(m["start"], m["end"]) for m in ms])  # продолжение хита
+        assert more and all(o["end"] <= m["start"] or o["start"] >= m["end"] for o in more for m in ms), (ms, more)
         assert len(hot_windows([-40.0] * 3000 + [-5.0] * 60 + [-40.0] * 3000, 2)) >= 2
         cs = cues([(10.0, 10.3, "раз"), (10.3, 10.6, "два,"), (10.7, 11.0, "три"), (12.0, 12.4, "четыре")], 10.0, 20.0)
         assert [round(c[0], 1) for c in cs] == [0.0, 0.3, 0.7, 2.0] and cs[0][2].startswith("{\\c&H00E5FF&}РАЗ"), cs
@@ -627,7 +697,23 @@ if __name__ == "__main__":
         assert banner_x("all", 1074) == 2 and banner_x("pause", 900) == 14 and banner_x("mid", 1018) == 30
         assert banner_y("all", 300) == BANNER_TOP and banner_y("pause", 600) == 660 and banner_y("mid", 601) == 658
         import tempfile
-        ev = pathlib.Path(tempfile.mkdtemp()) / "event.json"
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        make_ass([(0.0, 1.0, "РАЗ")], tmp / "s.ass", 960, "Что нашли?", 330, [(3.0, 6.5, "Припять, 3 км от ЧАЭС")])
+        ass = (tmp / "s.ass").read_text(encoding="utf-8")
+        assert "0:00:03.00,0:00:06.50,F,{\\pos(540,330)\\fad(200,200)}Припять" in ass and ",T,{\\pos(540,330)" in ass, ass
+        # тизер по картинке: Gemini выбрал кадр 2 → с ближайшего слова ~2 с; без ответа — None
+        OUT, saved = tmp, gemini
+        os.environ["GEMINI_KEY"] = "test"
+        ff("-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=40", tmp / "v.mp4")
+        ws = [(100.0 + i, 100.0 + i + 0.8, f"w{i}") for i in range(30)]
+        globals()["gemini"] = lambda prompt, images=(): {"frame": 2} if len(images) == 6 else {}
+        assert frame_hook(tmp / "v.mp4", {"start": 100.0, "end": 130.0}, 90.0, ws) == (13.95, 15.95)  # кадр 2 = 113,5 с
+        globals()["gemini"] = lambda prompt, images=(): {}
+        assert frame_hook(tmp / "v.mp4", {"start": 100.0, "end": 130.0}, 90.0, ws) is None
+        assert frame_hook(tmp / "v.mp4", {"start": 100.0, "end": 105.0}, 90.0, ws) is None  # короткий момент
+        globals()["gemini"] = saved
+        os.environ.pop("GEMINI_KEY")
+        ev = tmp / "event.json"
         ev.write_text(json.dumps({"client_payload": {"meta": {"learn": "Зашло: «А»"}}}), encoding="utf-8")
         os.environ["GITHUB_EVENT_PATH"] = str(ev)
         assert event_meta() == {"learn": "Зашло: «А»"}
