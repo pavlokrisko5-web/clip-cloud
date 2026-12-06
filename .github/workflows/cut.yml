@@ -39,7 +39,6 @@ jobs:
           TITLE: ${{ github.event.client_payload.meta.title }}
           CHANNEL: ${{ github.event.client_payload.meta.channel }}
           BANNER: ${{ toJSON(github.event.client_payload.meta.banner) }}   # баннер рекламодателя (через env — безопасно)
-          LEARN: ${{ github.event.client_payload.meta.learn }}   # что зашло и что нет в нашем TikTok — примеры для Gemini
           JOB_ID: ${{ github.event.client_payload.id }}
           LAYOUT: ${{ github.event.client_payload.layout }}
           SUBS: ${{ github.event.client_payload.subs }}
