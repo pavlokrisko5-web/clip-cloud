@@ -351,12 +351,12 @@ def banner_input(path) -> list[str]:
     return ["-stream_loop", "-1", *(["-c:v", "libvpx-vp9"] if suf == ".webm" else []), "-i", str(path)]
 
 
-def banner_size(path) -> tuple[int, int]:
-    """Ширина и высота баннера на кадре: площадь не меньше BANNER_AREA, шире кадра — нельзя."""
+def banner_size(path, area=BANNER_AREA) -> tuple[int, int]:
+    """Ширина и высота баннера на кадре: площадь не меньше area (доля экрана), шире кадра — нельзя."""
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                         "-of", "csv=p=0", str(path)], capture_output=True, text=True)
     w, h = map(int, r.stdout.strip().split(",")[:2])
-    bw = min(W, -(-int((BANNER_AREA * W * H * w / h) ** 0.5 + 1) // 2) * 2)
+    bw = min(W, -(-int((area * W * H * w / h) ** 0.5 + 1) // 2) * 2)
     return bw, round(bw * h / w / 2) * 2
 
 
@@ -364,7 +364,7 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     """9:16. split: верх — видео, низ — геймплей, субтитры на стыке; blur: видео целиком на размытом фоне;
     full: видео на весь экран (обрезка по центру). split без геймплея — как blur. Влезает в лимит Telegram 50 МБ.
     hook=(начало, конец) от начала момента: эта реплика идёт первой (тизер), потом момент с начала.
-    banner=(файл, "all" | "mid", ширина, высота): баннер весь ролик или 5 с в середине, сверху по центру."""
+    banner=(файл, "all" | "mid", ширина, высота, секунды): весь ролик или N секунд в середине, сверху по центру."""
     if hook:
         hs, he = hook
         src = (f"[0:v]split[h0][m0];[h0]trim={hs:.3f}:{he:.3f},setpts=PTS-STARTPTS[h1];[m0]trim=0:{d:.3f},setpts=PTS-STARTPTS[m1];"
@@ -387,8 +387,8 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
         vf = (f"[sv2]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
               f"[b]scale={round(W * 1.15)}:-2,crop={W}:ih*0.88,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
     if banner:
-        bp, when, bw, bh = banner
-        on = f":enable='between(t,{max(0.0, total / 2 - 2.5):.2f},{total / 2 + 2.5:.2f})'" if when == "mid" else ""
+        bp, when, bw, bh, secs = banner
+        on = f":enable='between(t,{max(0.0, total / 2 - secs / 2):.2f},{total / 2 + secs / 2:.2f})'" if when == "mid" else ""
         vf += (f"[base];[{2 if game else 1}:v]scale={bw}:{bh},format=rgba[bn];"
                f"[base][bn]overlay=(W-w)/2:{BANNER_TOP}{on}")
     vf = src + vf + (f",ass={pathlib.Path(subs).as_posix()}[v]" if subs else "[v]")
@@ -457,7 +457,10 @@ def main():
     OUT.mkdir(exist_ok=True)
     spec = json.loads(os.environ.get("BANNER") or "null") or {}
     bfile = banner_src(spec) if spec else None  # до QUIET: свой баннер качается по ключу бота
-    banner = (bfile, spec.get("when", "all"), *banner_size(bfile)) if bfile else None
+    banner = (bfile, spec.get("when", "all"), *banner_size(bfile, float(spec.get("area") or BANNER_AREA)),
+              float(spec.get("secs") or 5)) if bfile else None  # правила биржи из бота; нет — как у Botara
+    if banner and banner[2] * banner[3] < float(spec.get("area") or BANNER_AREA) * W * H * 0.98:
+        print(f"баннер слишком вытянутый: даже во всю ширину он {banner[2] * banner[3] / (W * H):.0%} экрана", flush=True)
     if spec and not bfile:
         print("баннер не найден — режу без него:", spec.get("name"), flush=True)
     if os.environ.get("QUIET"):  # проверочный прогон: в чат владельца ничего не шлём, клипы — только в артефакт
