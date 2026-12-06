@@ -343,6 +343,14 @@ def banner_src(spec: dict) -> pathlib.Path | None:
     return f if f.exists() and f.stat().st_size else None
 
 
+def banner_input(path) -> list[str]:
+    """Картинка — один кадр по кругу; анимация (GIF/видео) — по кругу целиком; WebM — с прозрачностью (libvpx)."""
+    suf = pathlib.Path(path).suffix.lower()
+    if suf in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        return ["-loop", "1", "-i", str(path)]
+    return ["-stream_loop", "-1", *(["-c:v", "libvpx-vp9"] if suf == ".webm" else []), "-i", str(path)]
+
+
 def banner_size(path) -> tuple[int, int]:
     """Ширина и высота баннера на кадре: площадь не меньше BANNER_AREA, шире кадра — нельзя."""
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
@@ -388,7 +396,7 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     for rate in ("5M", "3M", "1.6M"):  # потолок 5 Мбит/с: минутный клип ≈ 38 МБ — сразу в лимит
         q = ["-crf", "21", "-maxrate", rate, "-bufsize", rate]
         ff("-ss", f"{max(0.0, a):.3f}", "-t", f"{d:.3f}", "-i", part, *(["-i", game] if game else []),
-           *(["-loop", "1", "-i", banner[0]] if banner else []),
+           *(banner_input(banner[0]) if banner else []),
            "-filter_complex", vf, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
            "-c:v", "libx264", "-preset", "veryfast", *q, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
            "-map_metadata", "-1", "-movflags", "+faststart", out)
