@@ -70,7 +70,9 @@ def ydl(extra=None):
 
 
 def fetch_audio(url) -> tuple[pathlib.Path, dict]:
-    with ydl({"format": "bestaudio/ba/worst", "outtmpl": str(OUT / "audio.%(ext)s")}) as y:
+    # ffmpeg: у Twitch после перезапуска стрима в плейлисте второй init-фрагмент, родной HLS-загрузчик на нём падает
+    with ydl({"format": "bestaudio/ba/worst", "outtmpl": str(OUT / "audio.%(ext)s"),
+              "external_downloader": {"m3u8": "ffmpeg"}}) as y:
         info = y.sanitize_info(y.extract_info(url, download=True))
     return pathlib.Path(info["requested_downloads"][0]["filepath"]), info
 
