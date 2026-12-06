@@ -353,7 +353,7 @@ def frame_hook(part, m, offset, words) -> tuple[float, float] | None:
         return None
     s = next((w[0] - 0.05 for w in words if t - 0.1 <= w[0] <= t + 0.8), t)  # с начала ближайшего слова
     e = min(next((w[1] + 0.15 for w in words if w[1] >= s + 1.8), s + 2.2), s + 3.0, b)
-    return (round(s - a, 3), round(e - a, 3)) if e - s >= 1.0 else None
+    return (round(float(s - a), 3), round(float(e - a), 3)) if e - s >= 1.0 else None
 
 
 TRANSLIT = str.maketrans({"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z",
@@ -602,67 +602,76 @@ def main():
         head = telegram("sendMessage", {"chat_id": chat, "text": f"📁 {title[:200]}"}) or {}  # «папка»: клипы — ответами на неё
         reply = {"reply_to_message_id": head["result"]["message_id"]} if head.get("ok") else {}
         done = []
+        err = None
         for k, m in enumerate(moments, 1):
-            if aid:  # всё видео уже здесь — режем прямо из него
-                part, start = audio, 0.0
-            else:
-                part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
-                start = part_start(part, audio, max(0.0, m["start"] - 6))
-            first = next((w[0] for w in words if m["start"] - 0.2 <= w[0] <= m["start"] + 1.5), None)
-            if first is not None:  # первый кадр — сразу первое слово, без вдоха и паузы
-                m["start"] = max(0.0, first - 0.05)
-            d = m["end"] - m["start"]
-            variant = HOOKS[k % len(HOOKS)]  # эксперимент: бот сравнит просмотры и удержание по вариантам начала
-            hook = frame_hook(part, m, start, words) if variant == "frame" else None
-            if variant == "teaser" or (variant == "frame" and not hook):
-                hook, variant = hook_span(words, m), "teaser"
-            variant = variant if hook or variant == "cold" else "cold"  # тизер не нашёлся — по факту начало «сразу»
-            teaser = hook[1] - hook[0] if hook else 0.0
-            # эксперимент: половина клипов без геймплея снизу (размытый фон) — TikTok может считать сплит низким качеством
-            lay = "blur" if layout == "split" and k % 4 in (0, 3) else layout
-            game = fetch_gameplay(k, d + teaser, kind)[0] if lay == "split" else None
-            lay = "blur" if lay == "split" and not game else lay  # геймплей не скачался — по факту размытый фон
-            hook_text = re.sub(r"[{}\\]", "", m.get("hook_text", ""))
-            total_k, facts = d + teaser, m.get("facts") or []
-            plates = [(3.0, 6.5, facts[0])] if facts else []  # контекст после крючка; второй — во второй половине
-            plates += [(round(total_k * 0.62, 2), round(total_k * 0.62 + 3.5, 2), facts[1])] if len(facts) > 1 and total_k >= 20 else []
-            subs = OUT / "subs.ass" if hl or hook_text or plates else None
-            if subs:
-                cs = []
-                if hl and hook:  # субтитры тизера, затем всего момента со сдвигом
-                    cs = [(a, min(b, teaser), x) for a, b, x in cues(words, m["start"] + hook[0], m["start"] + hook[1], hl)]
-                cs += [(a + teaser, b + teaser, x) for a, b, x in cues(words, m["start"], m["end"], hl)] if hl else []
-                make_ass(cs, subs, SUB_Y["split" if game else lay if lay == "full" else "blur"], hook_text,
-                         BANNER_TOP + banner["h"] + 80 if banner and banner["when"] == "all" else 330, plates)  # крючок под баннером
-            if banner:
-                banner["at"] = banner_at(words, m, teaser, d + teaser)
-            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, lay, hook, banner)
-            if part != audio:
-                part.unlink(missing_ok=True)
-            if game:
-                game.unlink(missing_ok=True)
-            tags = " ".join("#" + t for t in clean_tags(m.get("tags", []), who))
-            if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower():
-                tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
-            head_line = m["title"] + (f" (часть {k + part0})" if len(moments) > 1 or part0 else "")  # серия: смотрят следующую часть
-            # A/B: нечётные клипы — с описанием для поиска, чётные — коротко; через 10 дней сравнить в аналитике TikTok
-            cap = f"{head_line}\n\n{m['desc']}\n\n{tags}" if k % 2 and m.get("desc") else f"{head_line}\n\n{tags}"
-            name = re.sub(r"\W+", "-", m["title"].lower()).strip("-")[:60] or f"clip-{k}"  # TikTok читает и имя файла
-            res = telegram("sendVideo", {"chat_id": chat, "caption": cap[:1000], "supports_streaming": "true", **reply},
-                           {"video": f"{clip};filename={name}.mp4"}) or {}
-            if res.get("ok"):
-                job = re.sub(r"\W", "", os.environ.get("JOB_ID", "")) or str(int(time.time()))
-                # span — продолжение хита не возьмёт тот же отрезок; hook/layout/rating — бот сравнит варианты по просмотрам
-                done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000],
-                             "span": [round(m["start"], 1), round(m["end"], 1)], "hook": variant, "layout": lay,
-                             **({"rating": m["rating"]} if m.get("rating") else {}),
-                             **({"banner": spec.get("name", "")} if banner else {}),
-                             **keep_for_posting(clip, f"{job}_{k:02d}.mp4")})
-            print(f"клип {k}: {m['end'] - m['start']:.0f} с, начало {variant}, {lay}, оценка {m.get('rating')}, "
-                  f"плашки {len(plates)}, тизер {hook} (Gemini: {m.get('hook')} от {m['start']:.1f}), "
-                  f"{clip.stat().st_size / 2**20:.1f} МБ", "отправлен" if res.get("ok") else f"не отправлен: {res}\n{cap}", flush=True)
+            try:
+                if aid:  # всё видео уже здесь — режем прямо из него
+                    part, start = audio, 0.0
+                else:
+                    part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
+                    start = part_start(part, audio, max(0.0, m["start"] - 6))
+                first = next((w[0] for w in words if m["start"] - 0.2 <= w[0] <= m["start"] + 1.5), None)
+                if first is not None:  # первый кадр — сразу первое слово, без вдоха и паузы
+                    m["start"] = max(0.0, first - 0.05)
+                d = m["end"] - m["start"]
+                # эксперимент: бот сравнит просмотры и удержание по вариантам начала. Жребий, а не k % 3: иначе начало,
+                # дизайн и длинная подпись (k % 2) ходят парами и их вклад не разделить
+                variant = random.choice(HOOKS)
+                hook = frame_hook(part, m, start, words) if variant == "frame" else None
+                if variant == "teaser" or (variant == "frame" and not hook):
+                    hook, variant = hook_span(words, m), "teaser"
+                variant = variant if hook or variant == "cold" else "cold"  # тизер не нашёлся — по факту начало «сразу»
+                teaser = hook[1] - hook[0] if hook else 0.0
+                # эксперимент: половина клипов без геймплея снизу (размытый фон) — TikTok может считать сплит низким качеством
+                lay = "blur" if layout == "split" and random.random() < 0.5 else layout
+                game = fetch_gameplay(k, d + teaser, kind)[0] if lay == "split" else None
+                lay = "blur" if lay == "split" and not game else lay  # геймплей не скачался — по факту размытый фон
+                hook_text = re.sub(r"[{}\\]", "", m.get("hook_text", ""))
+                total_k, facts = d + teaser, m.get("facts") or []
+                plates = [(3.0, 6.5, facts[0])] if facts else []  # контекст после крючка; второй — во второй половине
+                plates += [(round(total_k * 0.62, 2), round(total_k * 0.62 + 3.5, 2), facts[1])] if len(facts) > 1 and total_k >= 20 else []
+                subs = OUT / "subs.ass" if hl or hook_text or plates else None
+                if subs:
+                    cs = []
+                    if hl and hook:  # субтитры тизера, затем всего момента со сдвигом
+                        cs = [(a, min(b, teaser), x) for a, b, x in cues(words, m["start"] + hook[0], m["start"] + hook[1], hl)]
+                    cs += [(a + teaser, b + teaser, x) for a, b, x in cues(words, m["start"], m["end"], hl)] if hl else []
+                    make_ass(cs, subs, SUB_Y["split" if game else lay if lay == "full" else "blur"], hook_text,
+                             BANNER_TOP + banner["h"] + 80 if banner and banner["when"] == "all" else 330, plates)  # крючок под баннером
+                if banner:
+                    banner["at"] = banner_at(words, m, teaser, d + teaser)
+                clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, lay, hook, banner)
+                if part != audio:
+                    part.unlink(missing_ok=True)
+                if game:
+                    game.unlink(missing_ok=True)
+                tags = " ".join("#" + t for t in clean_tags(m.get("tags", []), who))
+                if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower():
+                    tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
+                head_line = m["title"] + (f" (часть {k + part0})" if len(moments) > 1 or part0 else "")  # серия: смотрят следующую часть
+                # A/B: нечётные клипы — с описанием для поиска, чётные — коротко; через 10 дней сравнить в аналитике TikTok
+                cap = f"{head_line}\n\n{m['desc']}\n\n{tags}" if k % 2 and m.get("desc") else f"{head_line}\n\n{tags}"
+                name = re.sub(r"\W+", "-", m["title"].lower()).strip("-")[:60] or f"clip-{k}"  # TikTok читает и имя файла
+                res = telegram("sendVideo", {"chat_id": chat, "caption": cap[:1000], "supports_streaming": "true", **reply},
+                               {"video": f"{clip};filename={name}.mp4"}) or {}
+                if res.get("ok"):
+                    job = re.sub(r"\W", "", os.environ.get("JOB_ID", "")) or str(int(time.time()))
+                    # span — продолжение хита не возьмёт тот же отрезок; hook/layout/rating — бот сравнит варианты по просмотрам
+                    done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000],
+                                 "span": [round(m["start"], 1), round(m["end"], 1)], "hook": variant, "layout": lay,
+                                 **({"rating": m["rating"]} if m.get("rating") else {}),
+                                 **({"banner": spec.get("name", "")} if banner else {}),
+                                 **keep_for_posting(clip, f"{job}_{k:02d}.mp4")})
+                print(f"клип {k}: {m['end'] - m['start']:.0f} с, начало {variant}, {lay}, оценка {m.get('rating')}, "
+                      f"плашки {len(plates)}, тизер {hook} (Gemini: {m.get('hook')} от {m['start']:.1f}), "
+                      f"{clip.stat().st_size / 2**20:.1f} МБ", "отправлен" if res.get("ok") else f"не отправлен: {res}\n{cap}", flush=True)
+            except Exception as e:  # noqa: BLE001 — один сломанный клип не должен терять остальные и список нарезки
+                err = e
+                print(f"клип {k} не вышел: {type(e).__name__}: {e}", flush=True)
+        if err and not done:
+            raise err
         save_result(title, url, done)
-        print(f"Готово: {len(moments)} клипов из «{title[:60]}».")
+        print(f"Готово: {len(done)} клипов из «{title[:60]}».")
     except Exception as e:  # noqa: BLE001 — сообщить в Telegram, что пошло не так
         say(f"⚠️ Нарезка не удалась: {type(e).__name__}: {str(e)[:300]}")
         raise
