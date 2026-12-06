@@ -307,9 +307,9 @@ def clean_tags(tags, who="") -> list[str]:
             and not any(n in t.translate(TRANSLIT) or n in t for n in names)][:5]
 
 
-def make_ass(cs, path, y, hook_text=""):
+def make_ass(cs, path, y, hook_text="", hook_y=330):
     t = lambda s: f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:05.2f}"  # noqa: E731
-    top = f"Dialogue: 1,{t(0)},{t(2.2)},T,{{\\pos(540,330)\\fad(0,250)}}{hook_text}\n" if hook_text else ""  # крючок с 1-го кадра
+    top = f"Dialogue: 1,{t(0)},{t(2.2)},T,{{\\pos(540,{hook_y})\\fad(0,250)}}{hook_text}\n" if hook_text else ""  # крючок с 1-го кадра
     path.write_text("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n\n[V4+ Styles]\n"
                     "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, "
                     "Shadow, Alignment, MarginL, MarginR, MarginV\n"
@@ -320,12 +320,43 @@ def make_ass(cs, path, y, hook_text=""):
 
 
 SUB_Y = {"split": MID, "blur": 1500, "full": 1400}  # где субтитры в каждом дизайне
+# баннер рекламодателя: ниже вкладок TikTok (верх ~130 px) и выше кнопок справа и подписи снизу — интерфейс его не закрывает;
+# площадь не меньше 1/6 экрана (правило Botara, у остальных бирж требования мягче)
+BANNER_TOP, BANNER_AREA = 150, 1 / 6
 
 
-def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None):
+def banner_src(spec: dict) -> pathlib.Path | None:
+    """Файл баннера: готовый из репозитория (banners/) или картинка, которую прислали боту (file_id в Telegram)."""
+    if spec.get("file"):
+        f = pathlib.Path(spec["file"])
+        return f if f.exists() else None
+    token = os.environ.get("TG_TOKEN")
+    if not (spec.get("file_id") and token):
+        return None
+    r = subprocess.run(["curl", "-sf", f"https://api.telegram.org/bot{token}/getFile?file_id={spec['file_id']}"],
+                       capture_output=True, text=True)
+    fp = (json.loads(r.stdout or "{}").get("result") or {}).get("file_path")
+    if not fp:
+        return None
+    f = OUT / f"banner{pathlib.Path(fp).suffix or '.png'}"
+    subprocess.run(["curl", "-sf", "-o", str(f), f"https://api.telegram.org/file/bot{token}/{fp}"], capture_output=True)
+    return f if f.exists() and f.stat().st_size else None
+
+
+def banner_size(path) -> tuple[int, int]:
+    """Ширина и высота баннера на кадре: площадь не меньше BANNER_AREA, шире кадра — нельзя."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                        "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    w, h = map(int, r.stdout.strip().split(",")[:2])
+    bw = min(W, -(-int((BANNER_AREA * W * H * w / h) ** 0.5 + 1) // 2) * 2)
+    return bw, round(bw * h / w / 2) * 2
+
+
+def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, banner=None):
     """9:16. split: верх — видео, низ — геймплей, субтитры на стыке; blur: видео целиком на размытом фоне;
     full: видео на весь экран (обрезка по центру). split без геймплея — как blur. Влезает в лимит Telegram 50 МБ.
-    hook=(начало, конец) от начала момента: эта реплика идёт первой (тизер), потом момент с начала."""
+    hook=(начало, конец) от начала момента: эта реплика идёт первой (тизер), потом момент с начала.
+    banner=(файл, "all" | "mid", ширина, высота): баннер весь ролик или 5 с в середине, сверху по центру."""
     if hook:
         hs, he = hook
         src = (f"[0:v]split[h0][m0];[h0]trim={hs:.3f}:{he:.3f},setpts=PTS-STARTPTS[h1];[m0]trim=0:{d:.3f},setpts=PTS-STARTPTS[m1];"
@@ -347,11 +378,17 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None):
     else:  # видео чуть крупнее кадра: края с чужими логотипами уходят за экран
         vf = (f"[sv2]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
               f"[b]scale={round(W * 1.15)}:-2,crop={W}:ih*0.88,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
+    if banner:
+        bp, when, bw, bh = banner
+        on = f":enable='between(t,{max(0.0, total / 2 - 2.5):.2f},{total / 2 + 2.5:.2f})'" if when == "mid" else ""
+        vf += (f"[base];[{2 if game else 1}:v]scale={bw}:{bh},format=rgba[bn];"
+               f"[base][bn]overlay=(W-w)/2:{BANNER_TOP}{on}")
     vf = src + vf + (f",ass={pathlib.Path(subs).as_posix()}[v]" if subs else "[v]")
     vf += f";[sa]afade=t=in:d=0.03,afade=t=out:st={max(0.0, total - 0.06):.3f}:d=0.06[a]"
     for rate in ("5M", "3M", "1.6M"):  # потолок 5 Мбит/с: минутный клип ≈ 38 МБ — сразу в лимит
         q = ["-crf", "21", "-maxrate", rate, "-bufsize", rate]
         ff("-ss", f"{max(0.0, a):.3f}", "-t", f"{d:.3f}", "-i", part, *(["-i", game] if game else []),
+           *(["-loop", "1", "-i", banner[0]] if banner else []),
            "-filter_complex", vf, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
            "-c:v", "libx264", "-preset", "veryfast", *q, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
            "-map_metadata", "-1", "-movflags", "+faststart", out)
@@ -409,12 +446,17 @@ def main():
     n = max(1, min(10, int(sys.argv[2]) if len(sys.argv) > 2 else 5))
     lmin, lmax = LENGTHS.get(sys.argv[3] if len(sys.argv) > 3 else "mid", LENGTHS["mid"])
     chat = os.environ.get("TG_CHAT", "")
+    OUT.mkdir(exist_ok=True)
+    spec = json.loads(os.environ.get("BANNER") or "null") or {}
+    bfile = banner_src(spec) if spec else None  # до QUIET: свой баннер качается по ключу бота
+    banner = (bfile, spec.get("when", "all"), *banner_size(bfile)) if bfile else None
+    if spec and not bfile:
+        print("баннер не найден — режу без него:", spec.get("name"), flush=True)
     if os.environ.get("QUIET"):  # проверочный прогон: в чат владельца ничего не шлём, клипы — только в артефакт
         os.environ.pop("TG_TOKEN", None)
     layout = os.environ.get("LAYOUT") or "split"
     hl = COLORS.get(os.environ.get("SUBS") or "yellow")  # None — без субтитров
     kind = os.environ.get("GAME") or "random"
-    OUT.mkdir(exist_ok=True)
     say = lambda t: (print(t, flush=True), telegram("sendMessage", {"chat_id": chat, "text": t}))  # noqa: E731
     try:
         if aid := os.environ.get("ASSET_ID"):  # YouTube: видео скачал планшет и выложил в релиз inbox
@@ -455,13 +497,16 @@ def main():
                 if hl and hook:  # субтитры тизера, затем всего момента со сдвигом
                     cs = [(a, min(b, teaser), x) for a, b, x in cues(words, m["start"] + hook[0], m["start"] + hook[1], hl)]
                 cs += [(a + teaser, b + teaser, x) for a, b, x in cues(words, m["start"], m["end"], hl)] if hl else []
-                make_ass(cs, subs, SUB_Y["split" if game else layout if layout == "full" else "blur"], hook_text)
-            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, layout, hook)
+                make_ass(cs, subs, SUB_Y["split" if game else layout if layout == "full" else "blur"], hook_text,
+                         BANNER_TOP + banner[3] + 80 if banner and banner[1] == "all" else 330)  # крючок под баннером
+            clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, layout, hook, banner)
             if part != audio:
                 part.unlink(missing_ok=True)
             if game:
                 game.unlink(missing_ok=True)
             tags = " ".join("#" + t for t in clean_tags(m.get("tags", []), who))
+            if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower():
+                tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
             head_line = m["title"] + (f" (часть {k})" if len(moments) > 1 else "")  # серия: смотрят следующую часть
             # A/B: нечётные клипы — с описанием для поиска, чётные — коротко; через 10 дней сравнить в аналитике TikTok
             cap = f"{head_line}\n\n{m['desc']}\n\n{tags}" if k % 2 and m.get("desc") else f"{head_line}\n\n{tags}"
@@ -471,6 +516,7 @@ def main():
             if res.get("ok"):
                 job = re.sub(r"\W", "", os.environ.get("JOB_ID", "")) or str(int(time.time()))
                 done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000],
+                             **({"banner": spec.get("name", "")} if banner else {}),
                              **keep_for_posting(clip, f"{job}_{k:02d}.mp4")})
             print(f"клип {k}: {m['end'] - m['start']:.0f} с, тизер {hook} (Gemini: {m.get('hook')} от {m['start']:.1f}), "
                   f"{clip.stat().st_size / 2**20:.1f} МБ", "отправлен" if res.get("ok") else f"не отправлен: {res}\n{cap}", flush=True)
