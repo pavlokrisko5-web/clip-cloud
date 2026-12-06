@@ -162,6 +162,15 @@ def gemini(prompt) -> object:
     raise RuntimeError("Gemini не ответил")
 
 
+def event_meta() -> dict:
+    """meta из задания бота — читаем из файла события, а не из env: env шага печатается в публичных логах Actions."""
+    try:
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as fh:
+            return (json.load(fh).get("client_payload") or {}).get("meta") or {}
+    except (KeyError, OSError, ValueError, AttributeError):
+        return {}
+
+
 def snap(segs, t, edge):
     pts = [s[0] if edge == "start" else s[1] for s in segs]
     return min(pts, key=lambda p: abs(p - t)) if pts else t
@@ -172,7 +181,7 @@ def pick(segs, loud, n, lmin, lmax, title) -> list[dict]:
     if os.environ.get("GEMINI_KEY"):
         try:
             lines = "\n".join(f"[{s[0]:.1f}-{s[1]:.1f}] {s[2]}" for s in segs)[:150_000]
-            learn = os.environ.get("LEARN", "").strip()[:3000]  # бот присылает, что зашло и что нет в нашем TikTok
+            learn = str(event_meta().get("learn") or "").strip()[:3000]  # бот присылает, что зашло и что нет в нашем TikTok
             learn = (f"Статистика нашего канала в TikTok — учись на ней (заголовок, просмотры, сколько зрителей осталось "
                      f"к 3-й секунде):\n{learn}\nВыбирай моменты, темы и заголовки, похожие на то, что зашло; избегай "
                      "похожего на то, что не зашло.\n") if learn else ""
@@ -615,6 +624,15 @@ if __name__ == "__main__":
         assert banner_at([], {"start": 0.0, "end": 10.0}, 0.0, 2.0) == 1.5
         assert banner_x("all", 1074) == 2 and banner_x("pause", 900) == 14 and banner_x("mid", 1018) == 30
         assert banner_y("all", 300) == BANNER_TOP and banner_y("pause", 600) == 660 and banner_y("mid", 601) == 658
+        import tempfile
+        ev = pathlib.Path(tempfile.mkdtemp()) / "event.json"
+        ev.write_text(json.dumps({"client_payload": {"meta": {"learn": "Зашло: «А»"}}}), encoding="utf-8")
+        os.environ["GITHUB_EVENT_PATH"] = str(ev)
+        assert event_meta() == {"learn": "Зашло: «А»"}
+        ev.write_text(json.dumps({"inputs": {"url": "x"}}), encoding="utf-8")  # ручной запуск — meta нет
+        assert event_meta() == {}
+        os.environ.pop("GITHUB_EVENT_PATH")
+        assert event_meta() == {}
         print("cut selftest ok")
     else:
         main()
