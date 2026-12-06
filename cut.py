@@ -328,6 +328,9 @@ SUB_Y = {"split": MID, "blur": 1500, "full": 1400}  # где субтитры в
 # баннер рекламодателя: ниже вкладок TikTok (верх ~130 px) и выше кнопок справа и подписи снизу — интерфейс его не закрывает;
 # площадь не меньше 1/6 экрана (правило Botara, у остальных бирж требования мягче)
 BANNER_TOP, BANNER_AREA = 150, 1 / 6
+# по центру: до 900 px в ширину и половины высоты, левее столбца кнопок TikTok (x > 930 — лайки, комменты);
+# в середине — 5 с, если правила не говорят иначе
+BIG_W, BIG_H, SAFE_R, BANNER_SECS = 900, 0.5, 930, 5
 
 
 def banner_src(spec: dict) -> pathlib.Path | None:
@@ -356,20 +359,44 @@ def banner_input(path) -> list[str]:
     return ["-stream_loop", "-1", *(["-c:v", "libvpx-vp9"] if suf == ".webm" else []), "-i", str(path)]
 
 
-def banner_size(path, area=BANNER_AREA) -> tuple[int, int]:
-    """Ширина и высота баннера на кадре: площадь не меньше area (доля экрана), шире кадра — нельзя."""
+def banner_size(path, area=BANNER_AREA, center=False) -> tuple[int, int]:
+    """Ширина и высота баннера на кадре: площадь не меньше area (доля экрана), шире кадра — нельзя.
+    center (в середине / пауза): крупно — до BIG_W px, но не выше половины кадра (если правила не требуют больше)."""
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                         "-of", "csv=p=0", str(path)], capture_output=True, text=True)
     w, h = map(int, r.stdout.strip().split(",")[:2])
-    bw = min(W, -(-int((area * W * H * w / h) ** 0.5 + 1) // 2) * 2)
+    bw = -(-int((area * W * H * w / h) ** 0.5 + 1) // 2) * 2
+    if center:
+        bw = max(bw, min(BIG_W, int(H * BIG_H * w / h)) // 2 * 2)
+    bw = max(2, min(W, bw))
     return bw, round(bw * h / w / 2) * 2
+
+
+def banner_x(when: str, bw: int) -> int:
+    """По центру кадра; в середине и на паузе — по центру свободной зоны слева от кнопок TikTok, если баннер в неё влезает."""
+    return (SAFE_R - bw) // 4 * 2 if when != "all" and bw <= SAFE_R else (W - bw) // 4 * 2
+
+
+def banner_y(when: str, bh: int) -> int:
+    """Весь ролик — сверху под вкладками TikTok; в середине и на паузе — по центру кадра."""
+    return BANNER_TOP if when == "all" else (H - bh) // 4 * 2
+
+
+def banner_at(words, m, teaser, total) -> float:
+    """Когда показать баннер (от начала клипа): в паузе между фразами ближе всего к середине — не обрывать слово."""
+    ws = [(a - m["start"] + teaser, b - m["start"] + teaser) for a, b, _ in words if m["start"] <= a and b <= m["end"]]
+    gaps = [(b1 + a2) / 2 for (_, b1), (a2, _) in zip(ws, ws[1:]) if a2 - b1 >= 0.12]
+    at = min(gaps, key=lambda g: abs(g - total / 2)) if gaps else total / 2
+    return round(min(max(at, 1.5), max(1.5, total - 1.5)), 3)
 
 
 def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, banner=None):
     """9:16. split: верх — видео, низ — геймплей, субтитры на стыке; blur: видео целиком на размытом фоне;
     full: видео на весь экран (обрезка по центру). split без геймплея — как blur. Влезает в лимит Telegram 50 МБ.
     hook=(начало, конец) от начала момента: эта реплика идёт первой (тизер), потом момент с начала.
-    banner=(файл, "all" | "mid", ширина, высота, секунды): весь ролик или N секунд в середине, сверху по центру."""
+    banner={file, when, w, h, secs, at}: when="all" — весь ролик сверху; "mid" — secs секунд вокруг at по центру поверх
+    видео; "pause" — в момент at видео замирает (темнеет, звук молчит) на secs секунд, баннер по центру, потом ролик
+    идёт дальше с того же места — зритель ничего не пропускает."""
     if hook:
         hs, he = hook
         src = (f"[0:v]split[h0][m0];[h0]trim={hs:.3f}:{he:.3f},setpts=PTS-STARTPTS[h1];[m0]trim=0:{d:.3f},setpts=PTS-STARTPTS[m1];"
@@ -391,17 +418,30 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     else:  # видео чуть крупнее кадра: края с чужими логотипами уходят за экран
         vf = (f"[sv2]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
               f"[b]scale={round(W * 1.15)}:-2,crop={W}:ih*0.88,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
+    vf = src + vf + (f",ass={pathlib.Path(subs).as_posix()}" if subs else "")  # баннер — поверх субтитров
+    sound = "[sa]"
     if banner:
-        bp, when, bw, bh, secs = banner
-        on = f":enable='between(t,{max(0.0, total / 2 - secs / 2):.2f},{total / 2 + secs / 2:.2f})'" if when == "mid" else ""
-        vf += (f"[base];[{2 if game else 1}:v]scale={bw}:{bh},format=rgba[bn];"
-               f"[base][bn]overlay=(W-w)/2:{BANNER_TOP}{on}")
-    vf = src + vf + (f",ass={pathlib.Path(subs).as_posix()}[v]" if subs else "[v]")
-    vf += f";[sa]afade=t=in:d=0.03,afade=t=out:st={max(0.0, total - 0.06):.3f}:d=0.06[a]"
+        when, secs, at = banner["when"], float(banner["secs"]), float(banner["at"])
+        s = at if when == "pause" else max(0.0, at - secs / 2)
+        if when == "pause":  # стоп-кадр: последний кадр до at держим secs секунд, затемняем; звук — тишина
+            vf += (f"[vs];[vs]split[p0][p1];[p0]trim=end={at:.3f},setpts=PTS-STARTPTS,"
+                   f"tpad=stop_mode=clone:stop_duration={secs:.2f},"
+                   f"drawbox=x=0:y=0:w=iw:h=ih:color=black@0.55:t=fill:enable='gte(t,{at:.3f})'[pa];"
+                   f"[p1]trim=start={at:.3f},setpts=PTS-STARTPTS[pb];[pa][pb]concat=n=2:v=1:a=0")
+            vf += (f"[vp];[sa]asplit[q0][q1];[q0]atrim=end={at:.3f},asetpts=PTS-STARTPTS,apad=pad_dur={secs:.2f}[qa];"
+                   f"[q1]atrim=start={at:.3f},asetpts=PTS-STARTPTS[qb];[qa][qb]concat=n=2:v=0:a=1[sp];[vp]null")
+            sound, total = "[sp]", total + secs
+        on, fade = "", ""
+        if when != "all":  # появляется и исчезает плавно
+            on = f":enable='between(t,{s:.2f},{s + secs:.2f})'"
+            fade = f",fade=t=in:st={s:.2f}:d=0.25:alpha=1,fade=t=out:st={s + secs - 0.25:.2f}:d=0.25:alpha=1"
+        vf += (f"[vb];[{2 if game else 1}:v]scale={banner['w']}:{banner['h']},format=rgba{fade}[bn];"
+               f"[vb][bn]overlay={banner_x(when, banner['w'])}:{banner_y(when, banner['h'])}{on}")
+    vf += f"[v];{sound}afade=t=in:d=0.03,afade=t=out:st={max(0.0, total - 0.06):.3f}:d=0.06[a]"
     for rate in ("5M", "3M", "1.6M"):  # потолок 5 Мбит/с: минутный клип ≈ 38 МБ — сразу в лимит
         q = ["-crf", "21", "-maxrate", rate, "-bufsize", rate]
         ff("-ss", f"{max(0.0, a):.3f}", "-t", f"{d:.3f}", "-i", part, *(["-i", game] if game else []),
-           *(banner_input(banner[0]) if banner else []),
+           *(banner_input(banner["file"]) if banner else []),
            "-filter_complex", vf, "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
            "-c:v", "libx264", "-preset", "veryfast", *q, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
            "-map_metadata", "-1", "-movflags", "+faststart", out)
@@ -462,10 +502,14 @@ def main():
     OUT.mkdir(exist_ok=True)
     spec = json.loads(os.environ.get("BANNER") or "null") or {}
     bfile = banner_src(spec) if spec else None  # до QUIET: свой баннер качается по ключу бота
-    banner = (bfile, spec.get("when", "all"), *banner_size(bfile, float(spec.get("area") or BANNER_AREA)),
-              float(spec.get("secs") or 5)) if bfile else None  # правила биржи из бота; нет — как у Botara
-    if banner and banner[2] * banner[3] < float(spec.get("area") or BANNER_AREA) * W * H * 0.98:
-        print(f"баннер слишком вытянутый: даже во всю ширину он {banner[2] * banner[3] / (W * H):.0%} экрана", flush=True)
+    when = spec.get("when") if spec.get("when") in ("all", "mid", "pause") else "all"
+    area = float(spec.get("area") or BANNER_AREA)  # правила биржи из бота; не сказано — как у Botara
+    banner = None
+    if bfile:
+        bw, bh = banner_size(bfile, area, center=when != "all")
+        banner = {"file": bfile, "when": when, "w": bw, "h": bh, "secs": float(spec.get("secs") or BANNER_SECS), "at": 0.0}
+        if bw * bh < area * W * H * 0.98:
+            print(f"баннер слишком вытянутый: даже во всю ширину он {bw * bh / (W * H):.0%} экрана", flush=True)
     if spec and not bfile:
         print("баннер не найден — режу без него:", spec.get("name"), flush=True)
     if os.environ.get("QUIET"):  # проверочный прогон: в чат владельца ничего не шлём, клипы — только в артефакт
@@ -514,7 +558,9 @@ def main():
                     cs = [(a, min(b, teaser), x) for a, b, x in cues(words, m["start"] + hook[0], m["start"] + hook[1], hl)]
                 cs += [(a + teaser, b + teaser, x) for a, b, x in cues(words, m["start"], m["end"], hl)] if hl else []
                 make_ass(cs, subs, SUB_Y["split" if game else layout if layout == "full" else "blur"], hook_text,
-                         BANNER_TOP + banner[3] + 80 if banner and banner[1] == "all" else 330)  # крючок под баннером
+                         BANNER_TOP + banner["h"] + 80 if banner and banner["when"] == "all" else 330)  # крючок под баннером
+            if banner:
+                banner["at"] = banner_at(words, m, teaser, d + teaser)
             clip = cut_clip(part, m["start"] - start, d, OUT / f"clip_{k:02d}.mp4", subs, game, layout, hook, banner)
             if part != audio:
                 part.unlink(missing_ok=True)
@@ -564,6 +610,11 @@ if __name__ == "__main__":
         assert hook_span(ws, {"start": 100.0, "end": 130.0}) is None
         assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (10.0, 12.9)}) == (9.95, 12.95)  # от начала момента
         assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (110.0, 119.0)}) == (9.95, 13.95)  # длинная → ~4 с
+        assert banner_at(ws, {"start": 100.0, "end": 130.0}, 0.0, 30.0) == 14.9  # пауза между словами у середины
+        assert banner_at(ws, {"start": 100.0, "end": 130.0}, 2.0, 32.0) == 15.9  # с тизером время сдвигается
+        assert banner_at([], {"start": 0.0, "end": 10.0}, 0.0, 2.0) == 1.5
+        assert banner_x("all", 1074) == 2 and banner_x("pause", 900) == 14 and banner_x("mid", 1018) == 30
+        assert banner_y("all", 300) == BANNER_TOP and banner_y("pause", 600) == 660 and banner_y("mid", 601) == 658
         print("cut selftest ok")
     else:
         main()
