@@ -147,9 +147,10 @@ def transcribe(audio, windows) -> tuple[list[list], list[tuple]]:
 
 
 def gemini(prompt, images=()) -> object:
-    """Ответ Gemini как JSON; images — JPEG-кадры (байты), если нейросеть должна посмотреть на картинку."""
+    """Ответ Gemini как JSON; images — JPEG-кадры (байты) или (mime, байты), например ролик ("video/mp4", …) для бота."""
     key = os.environ.get("GEMINI_KEY", "")
-    parts = [{"text": prompt}] + [{"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(b).decode()}} for b in images]
+    parts = [{"text": prompt}] + [{"inline_data": {"mime_type": m, "data": base64.b64encode(b).decode()}}
+                                  for m, b in (x if isinstance(x, tuple) else ("image/jpeg", x) for x in images)]
     body = json.dumps({"contents": [{"parts": parts}],
                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}}).encode()
     for attempt in range(8):
@@ -188,7 +189,7 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
         try:
             lines = "\n".join(f"[{s[0]:.1f}-{s[1]:.1f}] {s[2]}" for s in segs)[:150_000]
             meta = event_meta()
-            learn = str(meta.get("learn") or "").strip()[:3000]  # бот присылает, что зашло и что нет в нашем TikTok
+            learn = str(meta.get("learn") or "").strip()[:6000]  # бот присылает, что зашло и что нет в нашем TikTok
             learn = (f"Статистика нашего канала в TikTok — учись на ней (заголовок, просмотры, сколько зрителей осталось "
                      f"к 3-й секунде):\n{learn}\nВыбирай моменты, темы и заголовки, похожие на то, что зашло; избегай "
                      "похожего на то, что не зашло.\n") if learn else ""
