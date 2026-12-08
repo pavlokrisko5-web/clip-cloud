@@ -203,6 +203,12 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                          "(шутка, реакция, вывод, неожиданность), понятно без остального видео. Начало и конец — на границах "
                          "реплик из списка; моменты не пересекаются; отрезки расшифровки могут идти с пропусками — момент "
                          "целиком внутри одного куска.\n"
+                         "Что заходит в походах, сталке, заброшках (Припять, Чернобыль, бункеры) — по нашей статистике: "
+                         "событие со ставками (поймали охрана/военные/полиция, погоня, опасность, взятка), запуск или вскрытие "
+                         "чего-то (механизм, дверь, пушка), уникальный доступ (пульт, секретный объект), живые эмоции и юмор людей, "
+                         "странный факт с ответом («Зачем ходить задом наперёд в Чернобыле?»). НЕ заходит дорога без события: "
+                         "идут, едут, переходят реку, ищут ночлег, туман, подготовка, длинная экскурсия — до 3-й секунды "
+                         "доживает меньше половины зрителей. Такие моменты не бери или ставь им score не выше 5.\n"
                          "Зрители листают за 1 секунду, поэтому у каждого момента — тизер: hook_start/hook_end — самая сильная "
                          "реплика момента на 1-3 секунды (кульминация, шок, смешная реакция), НЕ из его первых 3 секунд; её покажем "
                          "в самом начале клипа, потом момент с начала. hook_text — надпись на первые 2 секунды: до 40 знаков, "
@@ -326,6 +332,13 @@ def hook_span(words, m) -> tuple[float, float] | None:
         return None
     s, e = ws[0][0] - 0.05, ws[-1][1] + 0.15
     return (round(float(s - a), 3), round(float(e - a), 3)) if 1.0 <= e - s <= 4.5 and s - a >= 3 else None
+
+
+def opening(words, m, hook, hook_text="") -> str:
+    """Первые ~3 секунды клипа текстом: надпись-крючок / что звучит (тизер или начало момента)."""
+    a = m["start"] + (hook[0] if hook else 0.0)
+    said = " ".join(w[2] for w in words if a <= w[0] < a + min(3.0, hook[1] - hook[0] if hook else 3.0))
+    return " / ".join(x for x in (hook_text, said) if x)[:120]
 
 
 HOOKS = ("teaser", "frame", "cold")  # A/B/C начала, по очереди: тизер-реплика / тизер-кадр по картинке / сразу с начала
@@ -616,14 +629,18 @@ def main():
                 d = m["end"] - m["start"]
                 # эксперимент: бот сравнит просмотры и удержание по вариантам начала. Жребий, а не k % 3: иначе начало,
                 # дизайн и длинная подпись (k % 2) ходят парами и их вклад не разделить
-                variant = random.choice(HOOKS)
+                # самообучение: бот присылает веса — чаще вариант, после которого больше зрителей доживает до 3-й секунды
+                hw = (meta.get("ab") or {}).get("hook") or {}
+                variant = random.choices(HOOKS, [float(hw.get(h, 1 / len(HOOKS))) for h in HOOKS])[0] if hw else random.choice(HOOKS)
                 hook = frame_hook(part, m, start, words) if variant == "frame" else None
                 if variant == "teaser" or (variant == "frame" and not hook):
                     hook, variant = hook_span(words, m), "teaser"
                 variant = variant if hook or variant == "cold" else "cold"  # тизер не нашёлся — по факту начало «сразу»
                 teaser = hook[1] - hook[0] if hook else 0.0
                 # эксперимент: половина клипов без геймплея снизу (размытый фон) — TikTok может считать сплит низким качеством
-                lay = "blur" if layout == "split" and random.random() < 0.5 else layout
+                lw = (meta.get("ab") or {}).get("layout") or {}
+                blur = float(lw.get("blur", 1)) / (float(lw.get("blur", 1)) + float(lw.get("split", 1)))
+                lay = "blur" if layout == "split" and random.random() < blur else layout
                 game = fetch_gameplay(k, d + teaser, kind)[0] if lay == "split" else None
                 lay = "blur" if lay == "split" and not game else lay  # геймплей не скачался — по факту размытый фон
                 hook_text = re.sub(r"[{}\\]", "", m.get("hook_text", ""))
@@ -659,6 +676,7 @@ def main():
                     # span — продолжение хита не возьмёт тот же отрезок; hook/layout/rating — бот сравнит варианты по просмотрам
                     done.append({"file_id": res["result"]["video"]["file_id"], "caption": cap[:1000],
                                  "span": [round(m["start"], 1), round(m["end"], 1)], "hook": variant, "layout": lay,
+                                 "open": opening(words, m, hook, hook_text),  # что зритель видит и слышит первым — бот учится
                                  **({"rating": m["rating"]} if m.get("rating") else {}),
                                  **({"banner": spec.get("name", "")} if banner else {}),
                                  **keep_for_posting(clip, f"{job}_{k:02d}.mp4")})
@@ -717,6 +735,9 @@ if __name__ == "__main__":
         ws = [(100.0 + i, 100.0 + i + 0.8, f"w{i}") for i in range(30)]
         globals()["gemini"] = lambda prompt, images=(): {"frame": 2} if len(images) == 6 else {}
         assert frame_hook(tmp / "v.mp4", {"start": 100.0, "end": 130.0}, 90.0, ws) == (13.95, 15.95)  # кадр 2 = 113,5 с
+        ow = [(100.0, 100.4, "Нас"), (100.5, 101.0, "поймали"), (110.0, 110.5, "Стоять!"), (113.5, 114.0, "нет")]
+        assert opening(ow, {"start": 100.0}, (10.0, 12.0), "Кто их поймал?") == "Кто их поймал? / Стоять!"
+        assert opening(ow, {"start": 100.0}, None) == "Нас поймали"
         globals()["gemini"] = lambda prompt, images=(): {}
         assert frame_hook(tmp / "v.mp4", {"start": 100.0, "end": 130.0}, 90.0, ws) is None
         assert frame_hook(tmp / "v.mp4", {"start": 100.0, "end": 105.0}, 90.0, ws) is None  # короткий момент
