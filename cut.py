@@ -212,15 +212,21 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                          "Зрители листают за 1 секунду, поэтому у каждого момента — тизер: hook_start/hook_end — самая сильная "
                          "реплика момента на 1-3 секунды (кульминация, шок, смешная реакция), НЕ из его первых 3 секунд; её покажем "
                          "в самом начале клипа, потом момент с начала. hook_text — надпись на первые 2 секунды: до 40 знаков, "
-                         "интрига или вопрос по сути момента («Что охрана нашла в бункере?»), без лжи.\n"
+                         "по сути момента, без лжи; форма у моментов РАЗНАЯ: вопрос («что охрана нашла в бункере?»), "
+                         "живая реплика из момента в кавычках, короткая реакция («мы такого не ждали»), просто где это.\n"
                          "Упаковка для нового канала (цель — охват и подписки; зритель НЕ видел исходник, его, канал и автора "
-                         "не упоминай), на языке видео:\n"
-                         "title — до 60 знаков, начинается с фразы, которую люди вбивают в поиск (место, явление, предмет), "
-                         "дальше интрига («Заброшенное метро: нас поймала охрана»); без дат, номеров, КАПСА; 1 эмодзи в конце можно;\n"
-                         "description — 2-3 коротких живых предложения: что происходит и почему досмотреть, естественно вплети 2-3 "
-                         "поисковые фразы по теме; без вопросов зрителю, без призывов лайкать/подписаться, без ссылок;\n"
-                         "tags — 3-5 хэштегов без #, только узкие по теме клипа (места, явления, предметы, сообщество: "
-                         "дигерство, чернобыль, заброшки); НЕ общие (fyp, рекомендации, viral, тренды) и НЕ имена каналов/авторов;\n"
+                         "не упоминай), на языке видео. Зрители сразу видят и не любят текст, написанный нейросетью, поэтому "
+                         "пиши как живой человек, который сам там был и выкладывает видео с телефона: просто, разговорно, "
+                         "можно от первого лица («нас спалила охрана в припяти»), как в заголовках людей из примеров ниже. "
+                         "Но грамотно: без орфографических и пунктуационных ошибок. Запрещено: шаблон «Место: интрига» через "
+                         "двоеточие, длинное тире, слова «невероятный», «загадочный», «тайны», «погрузитесь», «шок», «эпичный», "
+                         "«вы не поверите», восклицательные знаки подряд, КАПС. У разных моментов — разное построение заголовка.\n"
+                         "title — до 55 знаков, в нём слово, которое ищут (припять, чернобыль, бункер, сталкеры…); без дат и "
+                         "номеров; эмодзи — максимум один и не в каждом заголовке;\n"
+                         "description — одно короткое предложение по-человечески (что там случилось) или пусто; без SEO-набора "
+                         "слов, вопросов зрителю, призывов лайкать/подписаться и ссылок;\n"
+                         "tags — 2-3 коротких хэштега без #, какие ставят люди в этой нише (чернобыль, припять, сталкер, "
+                         "заброшка); НЕ длинные склейки слов, НЕ общие (fyp, рекомендации, viral) и НЕ имена каналов/авторов;\n"
                          "facts — 1-2 плашки-контекста до 45 знаков для зрителя, который не видел видео: где это, кто они, чем "
                          "опасно или необычно («Припять, 3 км от ЧАЭС»). Только то, что прямо есть в расшифровке или названии "
                          "видео, без выдумок и без имён каналов/авторов; нечего сказать — [];\n"
@@ -238,10 +244,10 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                     num = lambda k: float(m.get(k) or 0)  # noqa: E731
                     facts = [re.sub(r"[{}\\]", "", str(f)).strip()[:60] for f in (m.get("facts") or [])[:2]
                              if isinstance(m.get("facts"), list)]
-                    out.append({"start": a - 0.15, "end": b + 0.3, "title": str(m.get("title") or "").strip()[:70],
-                                "desc": re.sub(r"https?://\S+", "", str(m.get("description") or "")).strip()[:400],
+                    out.append({"start": a - 0.15, "end": b + 0.3, "title": human(str(m.get("title") or ""))[:70],
+                                "desc": human(re.sub(r"https?://\S+", "", str(m.get("description") or "")))[:400],
                                 "tags": [t for t in tags if t], "hook": (num("hook_start"), num("hook_end")),
-                                "hook_text": str(m.get("hook_text") or "").strip()[:60], "facts": [f for f in facts if f],
+                                "hook_text": human(str(m.get("hook_text") or ""))[:60], "facts": [human(f) for f in facts if f],
                                 "rating": max(1.0, min(10.0, num("score"))) if m.get("score") else None})
                 if len(out) >= n:
                     break
@@ -294,7 +300,7 @@ def fetch_gameplay(k, d, kind="random") -> tuple[pathlib.Path | None, str]:
 COLORS = {"yellow": "&H00E5FF&", "green": "&H5CFF3C&", "pink": "&HA64DFF&", "white": "&HFFFFFF&"}  # ASS: &HBBGGRR&
 
 
-def cues(words, t0, t1, hl="&H00E5FF&") -> list[tuple[float, float, str]]:
+def cues(words, t0, t1, hl="&H00E5FF&", up=True) -> list[tuple[float, float, str]]:
     """Субтитры по 1–3 слова в одну строку; текущее слово подсвечено. Время — от начала клипа.
     Надписи не накладываются (иначе текст дёргается), короткие паузы между ними не мигают."""
     ws = [(max(0.0, a - t0), min(t1, b) - t0, w) for a, b, w in words if b > t0 + 0.05 and a < t1 - 0.05]
@@ -309,7 +315,7 @@ def cues(words, t0, t1, hl="&H00E5FF&") -> list[tuple[float, float, str]]:
     for g in groups:
         for i, (a, b, _) in enumerate(g):
             end = g[i + 1][0] if i + 1 < len(g) else b + 0.25
-            text = " ".join(("{\\c" + hl + "}" + x.upper() + "{\\c&HFFFFFF&}") if j == i else x.upper()
+            text = " ".join(("{\\c" + hl + "}" + (x.upper() if up else x) + "{\\c&HFFFFFF&}") if j == i else (x.upper() if up else x)
                             for j, (_, _, x) in enumerate(g))
             out.append((a, end, text))
     for i in range(len(out) - 1):
@@ -379,8 +385,17 @@ GENERIC = {"recommendations", "рекомендации", "реки", "рек", 
 def clean_tags(tags, who="") -> list[str]:
     """3–5 узких хэштегов: без пустых общих (#fyp) и без имени канала-исходника — оно уводит зрителя к оригиналу."""
     names = {n for n in (re.sub(r"\W", "", x).lower() for x in [who, *re.split(r"[\s|/,.-]+", who)]) if len(n) >= 4}
-    return [t for t in tags if t not in GENERIC and not t.startswith(("fyp", "foryou"))
-            and not any(n in t.translate(TRANSLIT) or n in t for n in names)][:5]
+    return [t for t in tags if t not in GENERIC and not t.startswith(("fyp", "foryou")) and len(t) <= 16  # длинные склейки — «почерк» нейросети
+            and not any(n in t.translate(TRANSLIT) or n in t for n in names)][:3]
+
+
+def human(text: str) -> str:
+    """Убирает типичные приметы текста нейросети: длинное тире, ёлочки, многоточие-символ, точку в конце, лишние эмодзи."""
+    text = re.sub(r"\s*[—–]\s*", " - ", text).replace("…", "...").replace("«", "\"").replace("»", "\"")
+    emoji = re.findall(r"[\U0001F000-\U0001FAFF☀-➿]", text)
+    for e in emoji[1:]:  # одного эмодзи хватает: убираем лишние, начиная с первого вхождения
+        text = text.replace(e, "", 1)
+    return re.sub(r"\s{2,}", " ", re.sub(r"(?<![.!?])\.$", "", text.strip())).strip()
 
 
 def make_ass(cs, path, y, hook_text="", hook_y=330, facts=()):
@@ -650,9 +665,11 @@ def main():
                 subs = OUT / "subs.ass" if hl or hook_text or plates else None
                 if subs:
                     cs = []
+                    # разнообразие: цвет подсветки и регистр субтитров у каждого клипа свои — ролики не под копирку
+                    hk, up = random.choice(list(COLORS.values())), random.random() < 0.6
                     if hl and hook:  # субтитры тизера, затем всего момента со сдвигом
-                        cs = [(a, min(b, teaser), x) for a, b, x in cues(words, m["start"] + hook[0], m["start"] + hook[1], hl)]
-                    cs += [(a + teaser, b + teaser, x) for a, b, x in cues(words, m["start"], m["end"], hl)] if hl else []
+                        cs = [(a, min(b, teaser), x) for a, b, x in cues(words, m["start"] + hook[0], m["start"] + hook[1], hk, up)]
+                    cs += [(a + teaser, b + teaser, x) for a, b, x in cues(words, m["start"], m["end"], hk, up)] if hl else []
                     make_ass(cs, subs, SUB_Y["split" if game else lay if lay == "full" else "blur"], hook_text,
                              BANNER_TOP + banner["h"] + 80 if banner and banner["when"] == "all" else 330, plates)  # крючок под баннером
                 if banner:
@@ -711,7 +728,11 @@ if __name__ == "__main__":
         assert all(cs[i][1] <= cs[i + 1][0] for i in range(len(cs) - 1)), cs  # надписи не накладываются — не дёргаются
         assert cs[1][1] == cs[2][0], cs  # пауза 0,1 с между группами не мигает
         assert clean_tags(["дигерство", "креосан", "fypシ", "рекомендации", "kreosanlive", "припять", "чаэс", "заброшки",
-                           "бункер"], "Kreosan") == ["дигерство", "припять", "чаэс", "заброшки", "бункер"]
+                           "бункер"], "Kreosan") == ["дигерство", "припять", "чаэс"]
+        assert clean_tags(["заброшенныйбункерссср", "сталкер"]) == ["сталкер"]  # длинная склейка — почерк нейросети
+        assert human("Припять — нас поймала охрана… «Стоять!» 😱🔥.") == "Припять - нас поймала охрана... \"Стоять!\" 😱"
+        assert human("Залезли в бункер.") == "Залезли в бункер" and human("Ну и ну...") == "Ну и ну..."
+        assert cues([(0.0, 0.5, "раз")], 0, 5, "&H00E5FF&", up=False)[0][2] == "{\\c&H00E5FF&}раз{\\c&HFFFFFF&}"
         ws = [(100.0 + i, 100.0 + i + 0.8, f"w{i}") for i in range(30)]
         assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (110.0, 112.9)}) == (9.95, 12.95)
         assert hook_span(ws, {"start": 100.0, "end": 130.0, "hook": (101.0, 102.9)}) is None  # из первых 3 с — не тизер
