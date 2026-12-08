@@ -223,10 +223,9 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                          "«вы не поверите», восклицательные знаки подряд, КАПС. У разных моментов — разное построение заголовка.\n"
                          "title — до 55 знаков, в нём слово, которое ищут (припять, чернобыль, бункер, сталкеры…); без дат и "
                          "номеров; эмодзи — максимум один и не в каждом заголовке;\n"
-                         "description — одно короткое предложение по-человечески (что там случилось) или пусто; без SEO-набора "
-                         "слов, вопросов зрителю, призывов лайкать/подписаться и ссылок;\n"
-                         "tags — 2-3 коротких хэштега без #, какие ставят люди в этой нише (чернобыль, припять, сталкер, "
-                         "заброшка); НЕ длинные склейки слов, НЕ общие (fyp, рекомендации, viral) и НЕ имена каналов/авторов;\n"
+                         "tags — 7-9 коротких хэштегов без #, какие ставят люди в этой нише (чернобыль, припять, сталкер, "
+                         "заброшка, чзо…), только по теме клипа; НЕ длинные склейки слов, НЕ общие (fyp, рекомендации, viral) "
+                         "и НЕ имена каналов/авторов;\n"
                          "facts — 1-2 плашки-контекста до 45 знаков для зрителя, который не видел видео: где это, кто они, чем "
                          "опасно или необычно («Припять, 3 км от ЧАЭС»). Только то, что прямо есть в расшифровке или названии "
                          "видео, без выдумок и без имён каналов/авторов; нечего сказать — [];\n"
@@ -234,7 +233,7 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                          "1-4 — слабый (начало не цепляет или нет развязки). Не завышай: слабые мы не публикуем.\n"
                          + learn +
                          'Ответ — JSON-массив [{"start": секунды, "end": секунды, "hook_start": секунды, "hook_end": секунды, '
-                         '"hook_text": "...", "title": "...", "description": "...", "tags": [...], "facts": [...], "score": 1-10}].\n'
+                         '"hook_text": "...", "title": "...", "tags": [...], "facts": [...], "score": 1-10}].\n'
                          + lines)
             out = []
             for m in sorted(res if isinstance(res, list) else [], key=lambda m: -float(m.get("score") or 0)):
@@ -382,11 +381,15 @@ TRANSLIT = str.maketrans({"а": "a", "б": "b", "в": "v", "г": "g", "д": "d",
 GENERIC = {"recommendations", "рекомендации", "реки", "рек", "viral", "вирусное", "тренды", "тренд", "trending", "xyzbca"}
 
 
+FILL_TAGS = ("заброшка", "сталк", "urbex", "заброшки", "диггеры", "abandoned")  # общие для ниши — добить до 6
+
+
 def clean_tags(tags, who="") -> list[str]:
-    """3–5 узких хэштегов: без пустых общих (#fyp) и без имени канала-исходника — оно уводит зрителя к оригиналу."""
+    """6–9 коротких хэштегов ниши: без пустых общих (#fyp) и без имени канала-исходника — оно уводит зрителя к оригиналу."""
     names = {n for n in (re.sub(r"\W", "", x).lower() for x in [who, *re.split(r"[\s|/,.-]+", who)]) if len(n) >= 4}
-    return [t for t in tags if t not in GENERIC and not t.startswith(("fyp", "foryou")) and len(t) <= 16  # длинные склейки — «почерк» нейросети
-            and not any(n in t.translate(TRANSLIT) or n in t for n in names)][:3]
+    out = [t for t in tags if t not in GENERIC and not t.startswith(("fyp", "foryou")) and len(t) <= 16  # длинные склейки — «почерк» нейросети
+           and not any(n in t.translate(TRANSLIT) or n in t for n in names)][:9]
+    return list(dict.fromkeys(out + list(FILL_TAGS)))[:max(6, len(out))]
 
 
 def human(text: str) -> str:
@@ -683,8 +686,7 @@ def main():
                 if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower():
                     tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
                 head_line = m["title"] + (f" (часть {k + part0})" if len(moments) > 1 or part0 else "")  # серия: смотрят следующую часть
-                # A/B: нечётные клипы — с описанием для поиска, чётные — коротко; через 10 дней сравнить в аналитике TikTok
-                cap = f"{head_line}\n\n{m['desc']}\n\n{tags}" if k % 2 and m.get("desc") else f"{head_line}\n\n{tags}"
+                cap = f"{head_line}\n\n{tags}"  # без описания: длинный текст для продвижения выдаёт нейросеть (решение владельца)
                 name = re.sub(r"\W+", "-", m["title"].lower()).strip("-")[:60] or f"clip-{k}"  # TikTok читает и имя файла
                 res = telegram("sendVideo", {"chat_id": chat, "caption": cap[:1000], "supports_streaming": "true", **reply},
                                {"video": f"{clip};filename={name}.mp4"}) or {}
@@ -728,8 +730,9 @@ if __name__ == "__main__":
         assert all(cs[i][1] <= cs[i + 1][0] for i in range(len(cs) - 1)), cs  # надписи не накладываются — не дёргаются
         assert cs[1][1] == cs[2][0], cs  # пауза 0,1 с между группами не мигает
         assert clean_tags(["дигерство", "креосан", "fypシ", "рекомендации", "kreosanlive", "припять", "чаэс", "заброшки",
-                           "бункер"], "Kreosan") == ["дигерство", "припять", "чаэс"]
-        assert clean_tags(["заброшенныйбункерссср", "сталкер"]) == ["сталкер"]  # длинная склейка — почерк нейросети
+                           "бункер"], "Kreosan") == ["дигерство", "припять", "чаэс", "заброшки", "бункер", "заброшка"]
+        assert clean_tags(["заброшенныйбункерссср", "сталкер"]) == ["сталкер", *FILL_TAGS[:5]]  # длинная склейка — почерк нейросети
+        assert len(clean_tags([f"t{i}" for i in range(12)])) == 9
         assert human("Припять — нас поймала охрана… «Стоять!» 😱🔥.") == "Припять - нас поймала охрана... \"Стоять!\" 😱"
         assert human("Залезли в бункер.") == "Залезли в бункер" and human("Ну и ну...") == "Ну и ну..."
         assert cues([(0.0, 0.5, "раз")], 0, 5, "&H00E5FF&", up=False)[0][2] == "{\\c&H00E5FF&}раз{\\c&HFFFFFF&}"
