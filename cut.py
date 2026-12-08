@@ -244,7 +244,6 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                     facts = [re.sub(r"[{}\\]", "", str(f)).strip()[:60] for f in (m.get("facts") or [])[:2]
                              if isinstance(m.get("facts"), list)]
                     out.append({"start": a - 0.15, "end": b + 0.3, "title": human(str(m.get("title") or ""))[:70],
-                                "desc": human(re.sub(r"https?://\S+", "", str(m.get("description") or "")))[:400],
                                 "tags": [t for t in tags if t], "hook": (num("hook_start"), num("hook_end")),
                                 "hook_text": human(str(m.get("hook_text") or ""))[:60], "facts": [human(f) for f in facts if f],
                                 "rating": max(1.0, min(10.0, num("score"))) if m.get("score") else None})
