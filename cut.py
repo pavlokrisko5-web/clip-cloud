@@ -593,15 +593,15 @@ def sfx(style: str, teaser: float, total: float, beats=()) -> str:
     if style == "flash":
         hits = [t for k, t in enumerate(hits) if all(t - u >= 3 for u in hits[:k])]  # как вспышки: не чаще раза в 3 с
     thump = "+".join(f"gte(t,{t:.2f})*sin(2*PI*(48+90*exp(-(t-{t:.2f})*28))*(t-{t:.2f}))*exp(-(t-{t:.2f})*9)" for t in hits)
-    drone = "0.05*sin(2*PI*55*t)*(0.7+0.3*sin(0.7*t))+0.035*sin(2*PI*82.4*t)" if style in ("film", "doc") else ""
+    drone = "0.025*sin(2*PI*55*t)*(0.7+0.3*sin(0.7*t))+0.018*sin(2*PI*82.4*t)" if style in ("film", "doc") else ""
     whoosh = teaser if teaser and style != "doc" else 0.0
     parts = []
     if thump or drone:
         parts.append(f"aevalsrc=exprs='{('0.32*(' + thump + ')') if thump else '0'}+{drone or '0'}':s=48000:d={total:.3f},"
                      "aformat=channel_layouts=stereo[fx0]")
     if whoosh:  # розовый шум в полосе, нарастает к склейке и гаснет
-        parts.append(f"anoisesrc=c=pink:r=48000:a=0.5:d={total:.3f},bandpass=f=1800:w=2600,"
-                     f"volume='0.9*between(t,{whoosh - 0.35:.2f},{whoosh + 0.12:.2f})*sin(PI*(t-{whoosh - 0.35:.2f})/0.47)':eval=frame,"
+        parts.append(f"anoisesrc=c=pink:r=48000:a=0.5:d={total:.3f},bandpass=f=1800:width_type=h:w=2600,"
+                     f"volume='2.5*between(t,{whoosh - 0.35:.2f},{whoosh + 0.12:.2f})*sin(PI*(t-{whoosh - 0.35:.2f})/0.47)':eval=frame,"
                      "aformat=channel_layouts=stereo[fx1]")
     if not parts:
         return ""
