@@ -524,7 +524,10 @@ def keep_spans(words, t0, t1, loud=(), gap=0.6, pad=0.18) -> list[tuple[float, f
         if a2 - b1 > gap and (not inside or max(inside) < mean):
             spans.append((s - t0, b1 + pad - t0))
             s = a2 - pad
-    spans.append((s - t0, t1 - t0))
+    end = t1  # конец — сразу после последнего слова (тихий хвост прочь): ролик без паузы уходит на повтор
+    if ws and not any(loud[i] >= mean for i in range(math.ceil(ws[-1][1]), math.floor(t1)) if 0 <= i < len(loud)):
+        end = min(t1, ws[-1][1] + pad + 0.1)
+    spans.append((s - t0, end - t0))
     return [(round(a, 3), round(b, 3)) for a, b in spans if b - a > 0.05]
 
 
@@ -583,6 +586,30 @@ def style_vf(style: str, teaser: float, total: float, beats=()) -> str:
     return "[sv2]null[sv3];"
 
 
+def sfx(style: str, teaser: float, total: float, beats=()) -> str:
+    """Звуковой дизайн стиля — синтез ffmpeg, без чужой музыки: «вжух» на переходе после тизера, удар баса на склейках
+    (punch/flash), низкий гул-эмбиент для атмосферы (film/doc). Пусто — без эффектов. Выход — [fx] длиной total."""
+    hits = [t for t in beats if t > 0.5] if style in ("punch", "flash") else []
+    if style == "flash":
+        hits = [t for k, t in enumerate(hits) if all(t - u >= 3 for u in hits[:k])]  # как вспышки: не чаще раза в 3 с
+    thump = "+".join(f"gte(t,{t:.2f})*sin(2*PI*(48+90*exp(-(t-{t:.2f})*28))*(t-{t:.2f}))*exp(-(t-{t:.2f})*9)" for t in hits)
+    drone = "0.05*sin(2*PI*55*t)*(0.7+0.3*sin(0.7*t))+0.035*sin(2*PI*82.4*t)" if style in ("film", "doc") else ""
+    whoosh = teaser if teaser and style != "doc" else 0.0
+    parts = []
+    if thump or drone:
+        parts.append(f"aevalsrc=exprs='{('0.32*(' + thump + ')') if thump else '0'}+{drone or '0'}':s=48000:d={total:.3f},"
+                     "aformat=channel_layouts=stereo[fx0]")
+    if whoosh:  # розовый шум в полосе, нарастает к склейке и гаснет
+        parts.append(f"anoisesrc=c=pink:r=48000:a=0.5:d={total:.3f},bandpass=f=1800:w=2600,"
+                     f"volume='0.9*between(t,{whoosh - 0.35:.2f},{whoosh + 0.12:.2f})*sin(PI*(t-{whoosh - 0.35:.2f})/0.47)':eval=frame,"
+                     "aformat=channel_layouts=stereo[fx1]")
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0][:parts[0].rindex("[")] + "[fx];"
+    return ";".join(parts) + ";[fx0][fx1]amix=inputs=2:normalize=0[fx];"
+
+
 def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, banner=None, style="clean", spans=None,
              beats=()):
     """9:16. split: верх — видео, низ — геймплей, субтитры на стыке; blur: видео целиком на размытом фоне;
@@ -598,8 +625,10 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     for j, (s, e) in enumerate(segs):  # короткое затухание звука на стыках — без щелчков
         src += (f"[v{j}]trim={s:.3f}:{e:.3f},setpts=PTS-STARTPTS[vt{j}];[a{j}]atrim={s:.3f}:{e:.3f},asetpts=PTS-STARTPTS,"
                 f"afade=t=in:d=0.02,afade=t=out:st={max(0.0, e - s - 0.02):.3f}:d=0.02[at{j}];")
-    src += "".join(f"[vt{j}][at{j}]" for j in range(n)) + f"concat=n={n}:v=1:a=1[sv][sa];"
+    src += "".join(f"[vt{j}][at{j}]" for j in range(n)) + f"concat=n={n}:v=1:a=1[sv][sa0];"
     total = sum(e - s for s, e in segs)
+    fx = sfx(style, (hook[1] - hook[0]) if hook else 0.0, total, beats)  # до баннера: склейки — на этой шкале времени
+    src += fx + "[sa0][fx]amix=inputs=2:normalize=0:duration=first[sa];" if fx else "[sa0]anull[sa];"
     # уникальность: каждый клип чуть по-своему приближен, сдвинут и подкрашен — не копия исходника и не близнец соседа
     z, px, py = random.uniform(1.04, 1.1), random.uniform(0.2, 0.8), random.uniform(0.2, 0.8)
     src += (f"[sv]crop=trunc(iw/{z:.3f}/2)*2:trunc(ih/{z:.3f}/2)*2:(iw-ow)*{px:.2f}:(ih-oh)*{py:.2f},"
@@ -613,6 +642,9 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     else:  # видео чуть крупнее кадра: края с чужими логотипами уходят за экран
         vf = (f"[sv3]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
               f"[b]scale={round(W * 1.15)}:-2,crop={W}:ih*0.88,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
+    # рывок-зум первых 0,45 с (кадр «влетает» — глазу есть за что зацепиться) и резкость; субтитры поверх — не дёргаются
+    vf += (f",zoompan=z='if(lt(in,14),1.22-0.22*in/14,1)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={W}x{H}:fps=30,"
+           "unsharp=5:5:0.6:5:5:0")
     vf = src + vf + (f",ass={pathlib.Path(subs).as_posix()}" if subs else "")  # баннер — поверх субтитров
     sound = "[sa]"
     if banner:
@@ -632,7 +664,8 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
             fade = f",fade=t=in:st={s:.2f}:d=0.25:alpha=1,fade=t=out:st={s + secs - 0.25:.2f}:d=0.25:alpha=1"
         vf += (f"[vb];[{2 if game else 1}:v]scale={banner['w']}:{banner['h']},format=rgba{fade}[bn];"
                f"[vb][bn]overlay={banner_x(when, banner['w'])}:{banner_y(when, banner['h'])}{on}")
-    vf += f"[v];{sound}afade=t=in:d=0.03,afade=t=out:st={max(0.0, total - 0.06):.3f}:d=0.06[a]"
+    vf += (f"[v];{sound}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"  # громкость как у роликов TikTok: тихие пролистывают
+           f"afade=t=in:d=0.03,afade=t=out:st={max(0.0, total - 0.06):.3f}:d=0.06[a]")
     for rate in ("5M", "3M", "1.6M"):  # потолок 5 Мбит/с: минутный клип ≈ 38 МБ — сразу в лимит
         q = ["-crf", "21", "-maxrate", rate, "-bufsize", rate]
         ff("-ss", f"{max(0.0, a):.3f}", "-t", f"{d:.3f}", "-i", part, *(["-i", game] if game else []),
@@ -771,12 +804,11 @@ def main():
                        for a, b, x in words if m["start"] <= a < m["end"]]
                 m2 = {**m, "end": m["start"] + d}
                 beats = cut_beats(spans, ws2, m["start"], teaser, d + teaser)
-                # эксперимент: половина клипов без геймплея снизу (размытый фон) — TikTok может считать сплит низким качеством
+                # без геймплея снизу (для Чернобыля он выглядит дёшево): эксперимент «во весь экран» против размытого фона
                 lw = (meta.get("ab") or {}).get("layout") or {}
-                blur = float(lw.get("blur", 1)) / (float(lw.get("blur", 1)) + float(lw.get("split", 1)))
-                lay = "blur" if layout == "split" and random.random() < blur else layout
-                game = fetch_gameplay(k, d + teaser, kind)[0] if lay == "split" else None
-                lay = "blur" if lay == "split" and not game else lay  # геймплей не скачался — по факту размытый фон
+                blur = float(lw.get("blur", 1)) / (float(lw.get("blur", 1)) + float(lw.get("full", 1)))
+                lay = ("blur" if random.random() < blur else "full") if layout in ("split", "full") else layout
+                game = None
                 hook_text = re.sub(r"[{}\\]", "", m.get("hook_text", ""))
                 total_k, facts = d + teaser, m.get("facts") or []
                 plates = [(3.0, 6.5, facts[0])] if facts else []  # контекст после крючка; второй — во второй половине
@@ -860,9 +892,11 @@ if __name__ == "__main__":
         loud = [-40.0] * 30
         loud[15] = -10.0  # 15–16 с — громко (удар, крик)
         sp = keep_spans(ws, 10.0, 18.0, loud, 0.6)
-        assert sp == [(0.0, 1.18), (2.82, 8.0)], sp
-        assert keep_spans(ws, 10.0, 18.0, [], 0.35) == [(0.0, 1.18), (2.82, 3.58), (6.32, 8.0)]
-        assert round(remap(3.0, sp), 2) == 1.36 and remap(0.5, sp) == 0.5 and round(remap(8.0, sp), 2) == 6.36
+        assert sp == [(0.0, 1.18), (2.82, 7.28)], sp  # тихий хвост после «г» срезан — ролик сразу уходит на повтор
+        assert keep_spans(ws, 10.0, 18.0, [], 0.35) == [(0.0, 1.18), (2.82, 3.58), (6.32, 7.28)]
+        loud[17] = -10.0  # громкий хвост (взрыв после последнего слова) — остаётся
+        assert keep_spans(ws, 10.0, 18.0, loud, 0.6)[-1] == (2.82, 8.0)
+        assert round(remap(3.0, sp), 2) == 1.36 and remap(0.5, sp) == 0.5 and round(remap(8.0, sp), 2) == 5.64
         ws2 = [(10 + remap(a - 10, sp), 10 + remap(b - 10, sp), x) for a, b, x in ws]
         assert cut_beats(sp, ws2, 10.0, 1.5, 8.0) == [2.68, 6.36]  # склейка паузы = начало «в»; начало «г» после паузы
         # каждый стиль собирается ffmpeg-ом с тизером, вырезанными паузами и склейками; длина = тизер + оставленное
