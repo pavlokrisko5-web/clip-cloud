@@ -31,9 +31,19 @@ GAME_DIR = pathlib.Path("gameplay")
 API = f"https://api.github.com/repos/{os.environ.get('REPO', '')}/releases"
 
 
+def _run(*args,**kwargs):
+    kwargs.setdefault("creationflags",getattr(subprocess,"CREATE_NO_WINDOW",0))
+    return subprocess.run(*args,**kwargs)
+
+
+def _output(*args,**kwargs):
+    kwargs.setdefault("creationflags",getattr(subprocess,"CREATE_NO_WINDOW",0))
+    return subprocess.check_output(*args,**kwargs)
+
+
 def gh(*args) -> str:
     """Запрос к API релизов репозитория токеном самого запуска (GITHUB_TOKEN)."""
-    r = subprocess.run(["curl", "-sfL", "-H", f"Authorization: Bearer {os.environ.get('GH_API_TOKEN', '')}", *map(str, args)],
+    r = _run(["curl", "-sfL", "-H", f"Authorization: Bearer {os.environ.get('GH_API_TOKEN', '')}", *map(str, args)],
                        capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError(f"GitHub API: curl {r.returncode}")
@@ -47,11 +57,11 @@ MODELS = ("gemini-3.5-flash", "gemini-3-flash-preview", "gemini-flash-latest", "
 
 
 def ff(*args):
-    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
+    _run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
 
 
 def dur(path) -> float:
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+    r = _run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
                        capture_output=True, text=True)
     return float(r.stdout.strip() or 0)
 
@@ -60,7 +70,7 @@ def pcm(path, a=0.0, d=None, sr=16000):
     import numpy as np
     cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, a):.2f}"] + (["-t", f"{d:.2f}"] if d else []) + [
         "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"]
-    return np.frombuffer(subprocess.run(cmd, capture_output=True).stdout, dtype=np.int16).astype(np.float32) / 32768
+    return np.frombuffer(_run(cmd, capture_output=True).stdout, dtype=np.int16).astype(np.float32) / 32768
 
 
 # ---------- скачивание ----------
@@ -110,7 +120,7 @@ def part_start(part, audio, guess) -> float:
 
 # ---------- речь и моменты ----------
 def loudness(audio) -> list[float]:
-    r = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(audio), "-vn", "-af",
+    r = _run(["ffmpeg", "-hide_banner", "-i", str(audio), "-vn", "-af",
                         "aresample=8000,asetnsamples=8000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level",
                         "-f", "null", "-"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     return [float(v) if v not in ("-inf", "inf", "nan") else -90.0 for v in re.findall(r"RMS_level=(\S+)", r.stderr)]
@@ -132,6 +142,129 @@ def hot_windows(loud, n, win=120) -> list[tuple[float, float]]:
     return [(float(s), float(min(len(z), s + win))) for s in sorted(chosen)]
 
 
+# Словарь применяется к тексту и к тем же словам на исходной шкале времени.
+_TRANSCRIPT = [
+    (r"\bча\s*эс\b", "ЧАЭС"),
+    (r"\bч\s*з\s*о\b", "ЧЗО"),
+    (r"\bмсч[- ]?(?:126|сто двадцать шесть)\b", "МСЧ-126"),
+    (r"\b(?:зон[аеуыой]{1,2}\s+)(?:очуждения|отчюждения|от чуждения)\b",
+     lambda m: m[0].split()[0]+" отчуждения"),
+    (r"\b(в|на|про|через)\s+припеть\b", r"\1 Припять"),
+    (r"\b(в|из|до|к|у|о|по)\s+припети\b", r"\1 Припяти"),
+    (r"\bприпят(ь|и|ью)\b", lambda m: "Припят"+m[1].lower()),
+    (r"\bчернобыл(ь|я|е|ю|ем)\b", lambda m: "Чернобыл"+m[1].lower()),
+    (r"\bдоз[еи]метр(а|ом|ы|у|е)?\b", lambda m: "дозиметр"+(m[1] or "")),
+    (r"\bдигер(а|ов|ы|ам|ами)?\b", lambda m: "диггер"+(m[1] or "")),
+    (r"\bсталк[ие]р(а|ы|ов|ом|у|ами)?\b", lambda m: "сталкер"+(m[1] or "")),
+]
+_TRANSCRIPT = [(re.compile(expr, re.I), sub) for expr,sub in _TRANSCRIPT]
+
+
+def correct_transcript(text):
+    for regex, sub in _TRANSCRIPT:
+        text = regex.sub(sub, text)
+    return text
+
+
+def correct_words(words):
+    """Таймкоды неизменны, кроме слов, которые словарь объединяет в одно."""
+    result = []
+    i = 0
+    while i < len(words):
+        a,b,t = words[i]
+        fixed = correct_transcript(t.strip())
+        if not fixed:
+            i+=1
+            continue
+        if result and result[-1][2].casefold()=="от" and fixed.casefold().startswith("чуждения") and len(result)>=2 and re.fullmatch(r"зон[аеуыой]{1,2}",result[-2][2],re.I) and a-result[-1][1]<=.55:
+            a = result.pop()[0]
+            fixed = "от"+fixed
+        # Берём не более четырёх соседних слов и только в пределах одной реплики.
+        for j in range(i+1,min(i+4,len(words))):
+            if words[j][0]-words[j-1][1] > .55:
+                break
+            parts = [w[2].strip() for w in words[i:j+1]]
+            raw = " ".join(parts)
+            revised = correct_transcript(raw).split()
+            if not all(parts) or not revised:
+                break
+            if len(revised)==1:
+                fixed,b,i = revised[0],words[j][1],j
+                break
+            if len(revised)==2 and len(parts)==2 and revised[1]!=correct_transcript(parts[1]):
+                result.append((a,b,revised[0]))
+                a,b,fixed,i = words[j][0],words[j][1],revised[1],j
+                break
+        result.append((a,b,fixed))
+        i+=1
+    return result
+
+
+THEN_NOW, BELOW, FINDS, RISK = ("Тогда и сейчас", "Что скрывается под землёй",
+                               "Неожиданные находки", "Цена ошибки")
+_ARCHIVE = re.compile(r"\b(?:архивн\w*\s+(?:кадр|фото|съ[её]м|видео)|на\s+(?:стар\w+|этих)\s+(?:снимк|фото|кадрах\s+до\s+аварии)|хроник\w*\s+19\d\d)",re.I)
+_NOW = re.compile(r"\b(?:сейчас|теперь|сегодня|в наши дни|вот как выглядит)",re.I)
+_UNDER = re.compile(r"\b(?:бункер|тоннел|туннел|шахт[ауыое]|подзем|под земл|метро\b|катакомб|коллектор|бомбоубежищ|штольн)",re.I)
+_FOUND = re.compile(r"\b(?:наш[её]л|нашл[аио]|обнаружил\w*|откопал\w*|находк\w*|попалась|наткнул\w*|вот это да|ничего себе)\b",re.I)
+_RISK = re.compile(r"\b(?:ошибк|ошибл|ошибс|провалил|обрушил|сорвал[иса]|заблудил|отравил|застрял|потерял|сломал|затопил|доз[ау]\s+радиац|чуть не)",re.I)
+_EFFECT = re.compile(r"\b(?:в итоге|из-за|пришлось|вызвал|спасат|помощ|штраф|больниц|травм|перелом|выбирал|выбрались|последстви|едва|еле\b|поэтому)",re.I)
+_AMBIENT = re.compile(r"\b(?:шаг[иаов]|прислуш|слыш|скрип|щ[её]лк|тишин|тихо|эхо\b|дозиметр|хруст|стук|шорох|звук|гудит|послуш|погон|обвал|опасн|охрана|сирен)",re.I)
+_VISUAL = re.compile(r"\b(?:смотр|видите|панорам|красот|закат|рассвет|выглядит|покаж|здесь|вот|слева|справа|перед нами|спускаем|поднимаем)",re.I)
+
+
+def rubric(text):
+    old = _ARCHIVE.search(text)
+    if old and _NOW.search(text,old.end()) and re.search(r"припят|чернобыл|чаэс",text,re.I):
+        return THEN_NOW
+    if _RISK.search(text) and _EFFECT.search(text):
+        return RISK
+    if _FOUND.search(text) and not re.search(r"\b(?:не|если|может)\s+(?:наш|обнаруж|откоп|наткнул)",text,re.I):
+        return FINDS
+    return BELOW if _UNDER.search(text) else ""
+
+
+def auto_gameplay(text, duration):
+    """В автоматическом режиме оставляем кадр целиком при действии или редкой речи."""
+    if duration < 7 or _AMBIENT.search(text) or _VISUAL.search(text) or _RISK.search(text) or rubric(text):
+        return False
+    return len(re.findall(r"\b\w+\b",text)) >= max(16,1.95*duration)
+
+
+def teaser(words, start, end):
+    """Микротизер только для находки. Начало и конец по словам, без выдуманных реплик."""
+    ws = [(a,b,t) for a,b,t in words if start <= a < b <= end]
+    for i,(a,b,t) in enumerate(ws):
+        if a-start < 3.2 or not _FOUND.search(t):
+            continue
+        context = " ".join(x[2] for x in ws[max(0,i-2):i+4])
+        if rubric(context) != FINDS:
+            continue
+        j = i
+        if i and ws[i-1][2].lower() in ("мы","я","он","она","смотри","смотрите") and a-ws[i-1][1] <= .28:
+            j -= 1
+        left = ws[j][0]-.04
+        if left < start+3:
+            continue
+        for k in range(i,min(i+6,len(ws))):
+            if k>i and ws[k][0]-ws[k-1][1] > .4:
+                break
+            right = min(end,ws[k][1]+.08)
+            if .90 <= right-left <= 1.65:
+                return (round(left-start,3),round(right-start,3))
+            if right-left>1.65:
+                break
+    return None
+
+
+# Общий бюджет одного запуска, включая повторные попытки. Бот отдельно учитывает паузу после 429.
+_gemini_left = None
+_gemini_again = 0.
+
+
+def gemini_available():
+    return bool(os.environ.get("GEMINI_KEY")) and time.monotonic() >= _gemini_again and _gemini_left != 0
+
+
 def transcribe(audio, windows) -> tuple[list[list], list[tuple]]:
     """Фразы [начало, конец, текст] и слова (начало, конец, слово) по отрезкам; процессор сервера, язык — сам."""
     from faster_whisper import WhisperModel
@@ -141,20 +274,27 @@ def transcribe(audio, windows) -> tuple[list[list], list[tuple]]:
         out, info = model.transcribe(pcm(audio, a, b - a), language=lang, vad_filter=True, beam_size=1, word_timestamps=True)
         lang = lang or info.language
         for s in out:
-            segs.append([round(a + s.start, 2), round(a + s.end, 2), s.text.strip()])
+            segs.append([round(a + s.start, 2), round(a + s.end, 2), correct_transcript(s.text.strip())])
             words += [(a + w.start, a + w.end, w.word.strip()) for w in s.words or [] if w.word.strip()]
         print(f"  речь {a / 60:.0f}–{b / 60:.0f} мин: {len(segs)} фраз", flush=True)
-    return segs, words
+    return segs, correct_words(words)
 
 
-def gemini(prompt, images=(), attempts=8) -> object:
+def gemini(prompt, images=(), attempts=2) -> object:
     """Ответ Gemini как JSON; images — JPEG-кадры (байты) или (mime, байты), например ролик ("video/mp4", …) для бота."""
+    global _gemini_left, _gemini_again
+    if not gemini_available():
+        raise RuntimeError("Пауза запросов Gemini")
     key = os.environ.get("GEMINI_KEY", "")
     parts = [{"text": prompt}] + [{"inline_data": {"mime_type": m, "data": base64.b64encode(b).decode()}}
                                   for m, b in (x if isinstance(x, tuple) else ("image/jpeg", x) for x in images)]
     body = json.dumps({"contents": [{"parts": parts}],
                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}}).encode()
-    for attempt in range(attempts):
+    for attempt in range(min(attempts,2)):
+        if not gemini_available():
+            break
+        if _gemini_left is not None:
+            _gemini_left -= 1
         req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{MODELS[attempt % len(MODELS)]}"
                                      ":generateContent", data=body, method="POST",
                                      headers={"Content-Type": "application/json", "x-goog-api-key": key})
@@ -164,7 +304,10 @@ def gemini(prompt, images=(), attempts=8) -> object:
             return json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip()))
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, KeyError, ValueError) as e:
             print("  Gemini:", getattr(e, "code", type(e).__name__), flush=True)
-            if attempt+1 < attempts:
+            if getattr(e,"code",None) in (401,403,429):
+                _gemini_again = time.monotonic()+3600
+                break
+            if attempt+1 < attempts and gemini_available():
                 time.sleep(4 * (attempt + 1))
     raise RuntimeError("Gemini не ответил")
 
@@ -206,6 +349,9 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                          "(шутка, реакция, вывод, неожиданность), понятно без остального видео. Начало и конец — на границах "
                          "реплик из списка; моменты не пересекаются; отрезки расшифровки могут идти с пропусками — момент "
                          "целиком внутри одного куска.\n"
+                         "Предпочитай настоящие находки, бункеры и подземные реки, ошибки с реальными последствиями. "
+                         "Если в самом видео показаны архивные кадры Припяти и то же место сегодня, оставь обе сцены по порядку. "
+                         "Не добавляй непроверенных фактов и дат, не выдавай предположение за событие. "
                          "Что заходит в походах, сталке, заброшках (Припять, Чернобыль, бункеры) — по нашей статистике: "
                          "событие со ставками (поймали охрана/военные/полиция, погоня, опасность, взятка), запуск или вскрытие "
                          "чего-то (механизм, дверь, пушка), уникальный доступ (пульт, секретный объект), живые эмоции и юмор людей, "
@@ -275,8 +421,13 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
             if b - a > lmax:
                 break
             if b - a >= lmin:
-                score = max(loud[int(a):int(b) + 1] or [mean]) - mean + 3 * len(" ".join(s[2] for s in segs[i:j + 1]).split()) / (b - a)
-                cands.append({"start": a - 0.15, "end": b + 0.3, "score": score, "title": segs[i][2][:60]})
+                line = " ".join(s[2] for s in segs[i:j+1])
+                theme = rubric(line)
+                score = max(loud[int(a):int(b) + 1] or [mean])-mean + 3*len(line.split())/(b-a)
+                score += {THEN_NOW: 11, RISK: 8, FINDS: 7, BELOW: 3}.get(theme,0)
+                if line.endswith((".", "!", "?", "…")):
+                    score += 2
+                cands.append({"start": max(0., a - 0.15), "end": b + 0.3, "score": score, "title": segs[i][2][:60]})
     out = []
     for c in sorted(cands, key=lambda c: -c["score"]):
         if free(c["start"], c["end"]) and all(c["end"] <= o["start"] or c["start"] >= o["end"] for o in out):
@@ -419,7 +570,7 @@ def frame_hook(part, m, offset, words) -> tuple[float, float] | None:
     """Тизер по картинке: 6 кадров из глубины момента → Gemini выбирает тот, что остановит листающего; с него ~2 с
     (до конца слова). offset — где в файле part начинается видео. Не вышло — None (будет обычный тизер)."""
     a, b = m["start"], m["end"]
-    if b - a < 9 or not os.environ.get("GEMINI_KEY"):
+    if b - a < 9 or not gemini_available():
         return None
     ts = [a + 3.5 + (b - a - 5) * i / 5 for i in range(6)]
     try:
@@ -538,13 +689,13 @@ def banner_src(spec: dict) -> pathlib.Path | None:
     token = os.environ.get("TG_TOKEN")
     if not (spec.get("file_id") and token):
         return None
-    r = subprocess.run(["curl", "-sf", f"https://api.telegram.org/bot{token}/getFile?file_id={spec['file_id']}"],
+    r = _run(["curl", "-sf", f"https://api.telegram.org/bot{token}/getFile?file_id={spec['file_id']}"],
                        capture_output=True, text=True)
     fp = (json.loads(r.stdout or "{}").get("result") or {}).get("file_path")
     if not fp:
         return None
     f = OUT / f"banner{pathlib.Path(fp).suffix or '.bin'}"
-    subprocess.run(["curl", "-sf", "-o", str(f), f"https://api.telegram.org/file/bot{token}/{fp}"], capture_output=True)
+    _run(["curl", "-sf", "-o", str(f), f"https://api.telegram.org/file/bot{token}/{fp}"], capture_output=True)
     return f if f.exists() and f.stat().st_size else None
 
 
@@ -552,7 +703,7 @@ def banner_input(path) -> list[str]:
     """Картинка — один кадр по кругу; анимация (GIF/видео) — по кругу целиком; WebM — с прозрачностью (libvpx)."""
     # Telegram иногда возвращает путь без расширения даже для MP4.
     # -loop поддерживают только демультиплексоры изображений.
-    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+    probe = _run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                             "-show_entries", "format=format_name:stream=codec_name", "-of", "json", str(path)],
                            capture_output=True, text=True, timeout=30, check=True)
     info = json.loads(probe.stdout)
@@ -567,7 +718,7 @@ def banner_input(path) -> list[str]:
 def banner_size(path, area=BANNER_AREA, center=False) -> tuple[int, int]:
     """Ширина и высота баннера на кадре: площадь не меньше area (доля экрана), шире кадра — нельзя.
     center (в середине / пауза): крупно — до BIG_W px, но не выше половины кадра (если правила не требуют больше)."""
-    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+    r = _run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                         "-of", "csv=p=0", str(path)], capture_output=True, text=True)
     w, h = map(int, r.stdout.strip().split(",")[:2])
     bw = -(-int((area * W * H * w / h) ** 0.5 + 1) // 2) * 2
@@ -606,6 +757,9 @@ SUB_LOOK = {style: {"size": 68, "outline": 4} for style in STYLES}
 def keep_spans(words, t0, t1, loud=(), gap=0.6, pad=0.18) -> list[tuple[float, float]]:
     """Jump-cut: тихие паузы между фразами длиннее gap вырезаются, по краям остаётся pad. Громкая пауза — событие без
     слов (крик, удар, мотор) — остаётся. Отрезки — от t0."""
+    line = " ".join(w for a,b,w in words if t0 <= a < t1)
+    if _AMBIENT.search(line) or rubric(line)==THEN_NOW:
+        return [(0., t1-t0)]
     ws = sorted((a, b) for a, b, _ in words if t0 <= a < t1)
     mean = sum(loud) / len(loud) if loud else 0.0
     spans, s = [], t0
@@ -644,10 +798,90 @@ def cut_beats(spans, ws, t0, teaser, total) -> list[float]:
     return out
 
 
+def focus_track(frames):
+    """Центры кадра (0..1). Ищем локальные детали, движение и тёплые тона лица/рук."""
+    import numpy as np
+    _, h, w, _ = frames.shape
+    x = (np.arange(w) + .5) / w
+    # Не гоняемся за логотипом в углу или титрами вдоль нижнего края.
+    rows = np.sin(np.linspace(0, np.pi, h))[:, None]
+    kernel = np.exp(-.5 * ((x - .5) / .095) ** 2)
+    kernel /= kernel.sum()
+    last, previous, centers = .5, None, []
+    for frame in frames:
+        r, g, b = frame.astype(np.float32).transpose(2, 0, 1)
+        y = .299*r + .587*g + .114*b
+        edges = abs(np.diff(y, axis=1, prepend=y[:, :1])) + abs(np.diff(y, axis=0, prepend=y[:1]))
+        motion = 0 if previous is None else np.minimum(abs(y - previous), 70)
+        warm = (r > 65) & (r > g+8) & (g > b) & (r < g*1.9)
+        contrast = np.minimum(abs(y - np.median(y)), 100)
+        detail = np.minimum(edges, 80) + .15*contrast + 14*warm
+        # Учитываем движение только там, где есть детали сейчас, без следа от прошлого кадра.
+        weights = (rows * detail * (1 + motion/35)).mean(axis=0)
+        scores = np.convolve(weights, kernel, mode="same")
+        peak = scores.max()
+        if peak > max(1.2, 1.45*scores.mean()):
+            pick = int(np.argmax(scores * (1 - .4*abs(x-last))))
+            # Два равноценных объекта по разным краям — удерживаем прежний план.
+            if scores[pick] > 1.1*scores[abs(x-x[pick]) > .28].max():
+                last = float(x[pick])
+        centers.append(last)
+        previous = y
+    # Медиана убирает одиночные промахи. Мелкие смещения не двигают камеру.
+    filtered = np.median([centers[:1]+centers[:-1], centers, centers[1:]+centers[-1:]], axis=0)
+    stable = [float(filtered[0])]
+    for center in filtered[1:]:
+        delta = float(center) - stable[-1]
+        if abs(delta) <= .035:
+            stable.append(stable[-1])
+        elif abs(delta) > .25:
+            stable.append(float(center))
+        else:
+            stable.append(stable[-1] + .65*delta)
+    return stable
+
+
+def subject_crop(path, start, duration, target_height):
+    """Кадрируем до split/trim, чтобы тизер и вырезанные паузы не сдвигали слежение."""
+    if not target_height or not 0 < duration <= 100:
+        return ""
+    try:
+        import numpy as np
+        options = dict(stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        size = _output(["ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)], timeout=5, **options)
+        w, h = map(int, size.strip().split(b",")[:2])
+        if w <= h or h < 32:
+            return ""
+        pixels = _output(["ffmpeg", "-v", "error", "-threads", "2",
+            "-ss", f"{max(0,start):.3f}", "-t", f"{duration:.3f}", "-i", str(path),
+            "-vf", "fps=2:start_time=0,scale=112:64:flags=area,format=rgb24",
+            "-frames:v", "200", "-f", "rawvideo", "-"], timeout=25, **options)
+        if not pixels:
+            return ""
+        centers = focus_track(np.frombuffer(pixels, np.uint8).reshape(-1, 64, 112, 3))
+        if all(abs(c-.5) < .035 for c in centers):
+            return ""
+        terms = []
+        for i, (left, right) in enumerate(zip(centers, centers[1:])):
+            delta = right-left
+            if delta:
+                # На резкой смене плана сразу переносим центр, иначе ведём плавно.
+                ramp = f"gte(t,{(i+1)/2:.2f})" if abs(delta) > .25 else f"clip((t-{i/2+.25:.2f})*2,0,1)"
+                terms.append(f"{delta:+.5f}*{ramp}")
+        # Длинная цепочка сложений выходит за предел глубины выражения FFmpeg.
+        expr = f"{centers[0]:.5f}" + "".join(
+            "+(" + "".join(terms[i:i+16]) + ")" for i in range(0, len(terms), 16))
+        return (f"crop=w='min(iw,trunc(ih*{W}/{target_height}/2)*2)':h=ih:"
+                f"x='clip(iw*({expr})-ow/2,0,iw-ow)':y=0,")
+    except (ImportError, ValueError, OSError, subprocess.SubprocessError):
+        return ""
+
+
 def shot_grade(path, start):
     """Оценка экспозиции по миниатюре сцены, постоянная коррекция на весь фрагмент."""
     try:
-        pixels = subprocess.check_output(["ffmpeg","-v","error","-ss",str(max(0,start)),"-i",str(path),
+        pixels = _output(["ffmpeg","-v","error","-ss",str(max(0,start)),"-i",str(path),
                     "-frames:v","1","-vf","scale=96:54:flags=area,format=gray","-f","rawvideo","-"],
                     timeout=15,stderr=subprocess.DEVNULL)
         if len(pixels)==96*54:
@@ -705,10 +939,28 @@ def sfx(style: str, teaser: float, total: float, beats=()) -> str:
     return ";".join(parts) + ";[fx0][fx1]amix=inputs=2:normalize=0[fx];"
 
 
+def clip_gain(part, start, duration):
+    """Одна поправка на весь фрагмент: сохраняем перепады громкости речи и окружения."""
+    try:
+        result = _run([
+            "ffmpeg", "-hide_banner", "-nostats", "-ss", f"{max(0,start):.3f}", "-t", f"{duration:.3f}",
+            "-i", str(part), "-map", "0:a:0", "-af",
+            "aformat=sample_rates=48000:channel_layouts=stereo,ebur128=peak=true:framelog=verbose",
+            "-f", "null", "-"
+        ], capture_output=True, check=True, timeout=12, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        loudness = float(re.findall(rb"\bI:\s*([-\d.]+) LUFS", result.stderr)[-1])
+        peak = float(re.findall(rb"\bPeak:\s*([-\d.]+) dBFS", result.stderr)[-1])
+        # Цель −16 LUFS, запас 2 дБ до пика. Не вытягиваем шум почти пустой дорожки.
+        desired = -16 - loudness if loudness > -50 else 0
+        return min(desired, 9, -2 - peak)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return 0
+
+
 def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, banner=None, style="clean", spans=None,
              beats=()):
     """9:16. split: верх — видео, низ — геймплей, субтитры на стыке; blur: видео целиком на размытом фоне;
-    full: видео на весь экран (обрезка по центру). split без геймплея — как blur. Влезает в лимит Telegram 50 МБ.
+    full: видео на весь экран. В full и split следим за объектом. split без геймплея — как blur.
     hook=(начало, конец) от начала момента: эта реплика идёт первой (тизер), потом момент с начала.
     spans — какие куски момента оставить (паузы вырезаны, keep_spans); beats — склейки камеры (cut_beats).
     banner={file, when, w, h, secs, at}: when="all" — весь ролик сверху; "mid" — secs секунд вокруг at по центру поверх
@@ -716,18 +968,21 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     идёт дальше с того же места — зритель ничего не пропускает."""
     segs = ([hook] if hook else []) + (spans or [(0.0, d)])
     n = len(segs)
-    has_audio = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+    has_audio = _output(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
                                          "stream=index", "-of", "csv=p=0", str(part)]).strip()
-    # Убираем нечисловые значения до микширования, иначе ломается AAC после loudnorm.
+    # Убираем нечисловые значения до микширования, чтобы не ломался AAC.
+    gain = clip_gain(part, a, d) if has_audio else 0
     audio_input = ("[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo,"
                    "aeval='if(isnan(val(ch)),0,clip(val(ch),-1,1))':c=same,") if has_audio else f"anullsrc=r=48000:cl=stereo:d={d:.3f},"
-    src = f"[0:v]split={n}" + "".join(f"[v{j}]" for j in range(n)) + f";{audio_input}asplit={n}" + "".join(f"[a{j}]" for j in range(n)) + ";"
+    track = subject_crop(part, a, d, H if layout=="full" else MID if game and layout=="split" else None)
+    src = f"[0:v]{track}split={n}" + "".join(f"[v{j}]" for j in range(n)) + f";{audio_input}asplit={n}" + "".join(f"[a{j}]" for j in range(n)) + ";"
     for j, (s, e) in enumerate(segs):  # короткое затухание звука на стыках — без щелчков
         src += (f"[v{j}]trim={s:.3f}:{e:.3f},setpts=PTS-STARTPTS[vt{j}];[a{j}]atrim={s:.3f}:{e:.3f},asetpts=PTS-STARTPTS,"
                 f"afade=t=in:d=0.02,afade=t=out:st={max(0.0, e - s - 0.02):.3f}:d=0.02[at{j}];")
     src += "".join(f"[vt{j}][at{j}]" for j in range(n)) + f"concat=n={n}:v=1:a=1[sv][sa0];"
     total = sum(e - s for s, e in segs)
-    fx = sfx(style, (hook[1] - hook[0]) if hook else 0.0, total, beats)  # до баннера: склейки — на этой шкале времени
+    # Стиль по умолчанию влияет только на изображение. Эффекты — явная опция.
+    fx = sfx(style, (hook[1] - hook[0]) if hook else 0.0, total, beats) if os.getenv("CUT_SFX") == "1" else ""
     src += (fx + "[sa0][fx]amix=inputs=2:normalize=0:duration=first,"
             "aeval='if(isnan(val(ch)),0,clip(val(ch),-1,1))':c=same[sa];") if fx else "[sa0]anull[sa];"
     grade = shot_grade(part, a+min(d/3,1.4))
@@ -764,7 +1019,8 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
             fade = f",fade=t=in:st={s:.2f}:d=0.25:alpha=1,fade=t=out:st={s + secs - 0.25:.2f}:d=0.25:alpha=1"
         vf += (f"[vb];[{2 if game else 1}:v]scale={banner['w']}:{banner['h']},format=rgba{fade}[bn];"
                f"[vb][bn]overlay={banner_x(when, banner['w'])}:{banner_y(when, banner['h'])}{on}")
-    vf += (f"[v];{sound}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,"  # громкость как у роликов TikTok: тихие пролистывают
+    limiter = "alimiter=limit=0.794:level=false:latency=true,"
+    vf += (f"[v];{sound}volume={gain:.2f}dB,{limiter}aresample=48000,"
            f"afade=t=in:d=0.03,afade=t=out:st={max(0.0, total - 0.06):.3f}:d=0.06[a]")
     for rate in ("5M", "3M", "1.6M"):  # потолок 5 Мбит/с: минутный клип ≈ 38 МБ — сразу в лимит
         q = ["-crf", "21", "-maxrate", rate, "-bufsize", rate]
@@ -776,10 +1032,9 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
         try:
             ff(*args)
         except subprocess.CalledProcessError:
-            # Некорректные значения из loudnorm могут привести к отказу AAC.
-            # Повтор с исходной громкостью сохраняет и речь, и баннер.
-            print("Повтор монтажа без loudnorm", flush=True)
-            fallback = vf.replace("loudnorm=I=-14:TP=-1.5:LRA=11,", "")
+            # На старых сборках FFmpeg без компенсации задержки используем абсолютный потолок.
+            print("Повтор монтажа с простым ограничителем пиков", flush=True)
+            fallback = vf.replace(limiter, "aeval='clip(val(ch),-0.794,0.794)':c=same,")
             ff(*(fallback if v == vf else v for v in args))
         if 0 < out.stat().st_size < 49 * 2**20:
             return out
@@ -796,7 +1051,7 @@ def telegram(method, data, files=None):
         cmd += ["--form-string", f"{k}={v}"]
     for k, v in (files or {}).items():
         cmd += ["-F", f"{k}=@{v}"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = _run(cmd, capture_output=True, text=True)
     return json.loads(r.stdout or "{}")
 
 
@@ -912,7 +1167,7 @@ def story_parts(segs, moments, total, count, max_length, skip):
 
 def review_cut(clip, cs, duration, layout, has_banner):
     """Проверка сжатой копии готового видео. Только ограниченный набор правок."""
-    if not os.environ.get("GEMINI_KEY") or duration < 4:
+    if not gemini_available() or duration < 4:
         return {}
     small = OUT / "director.mp4"
     try:
@@ -1024,6 +1279,8 @@ def recovery_moments(request, total, skip):
 
 
 def main():
+    global _gemini_left
+    _gemini_left = 4
     url = sys.argv[1]
     n = max(1, min(10, int(sys.argv[2]) if len(sys.argv) > 2 else 5))
     lmin, lmax = LENGTHS.get(sys.argv[3] if len(sys.argv) > 3 else "mid", LENGTHS["mid"])
@@ -1122,8 +1379,12 @@ def main():
                 else:
                     part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
                     start = part_start(part, audio, max(0.0, m["start"] - 6))
+                m["start"],m["end"] = max(0.,m["start"]),min(total,m["end"])
+                scene = " ".join(w for a,b,w in words if m["start"]<=a<m["end"])
+                theme = rubric(scene)
+                ambient = bool(_AMBIENT.search(scene)) or theme == THEN_NOW
                 first = next((w[0] for w in words if m["start"] - 0.2 <= w[0] <= m["start"] + 1.5), None)
-                if first is not None and not recovery and not m.get("story"):  # первый кадр — сразу первое слово, без вдоха и паузы
+                if first is not None and not ambient and not recovery and not m.get("story"):  # первый кадр — сразу первое слово, без вдоха и паузы
                     m["start"] = max(0.0, first - 0.05)
                 d = m["end"] - m["start"]
                 # эксперимент: бот сравнит просмотры и удержание по вариантам начала. Жребий, а не k % 3: иначе начало,
@@ -1131,17 +1392,26 @@ def main():
                 # самообучение: бот присылает веса — чаще вариант, после которого больше зрителей доживает до 3-й секунды
                 hw = (meta.get("ab") or {}).get("hook") or {}
                 variant = random.choices(HOOKS, [float(hw.get(h, 1 / len(HOOKS))) for h in HOOKS])[0] if hw else random.choice(HOOKS)
-                hook = frame_hook(part, m, start, words) if variant == "frame" else None
-                if variant == "teaser" or (variant == "frame" and not hook):
+                hook = None
+                if ambient or m.get("story") or recovery:
+                    variant = "cold"
+                elif theme == FINDS:
+                    hook = teaser(words,m["start"],m["end"])
+                    variant = "teaser" if hook else "cold"
+                elif variant == "frame":
+                    hook = frame_hook(part, m, start, words)
+                if not hook and variant in ("teaser","frame"):
                     hook, variant = hook_span(words, m), "teaser"
                 variant = variant if hook or variant == "cold" else "cold"  # тизер не нашёлся — по факту начало «сразу»
-                teaser = hook[1] - hook[0] if hook else 0.0
+                intro_len = hook[1] - hook[0] if hook else 0.0
                 # монтаж: половина — стиль от нейросети-монтажёра под настроение момента, половина — жребий с весами
                 # самообучения (чтобы было с чем сравнивать); два одинаковых стиля подряд не ставим
                 sw = (meta.get("ab") or {}).get("style") or {}
                 style = m.get("style") if m.get("style") in STYLES and random.random() < 0.5 else \
                     random.choices(STYLES, [float(sw.get(s, 1 / len(STYLES))) for s in STYLES])[0]
                 style = random.choice([s for s in STYLES if s != prev]) if style == prev else style
+                if theme or ambient:
+                    style = "film" if ambient else "doc"
                 if triple:
                     style = ("clean", "punch", "film")[k - 1]
                 prev = style
@@ -1151,18 +1421,31 @@ def main():
                 ws2 = [(m["start"] + remap(a - m["start"], spans), m["start"] + remap(b - m["start"], spans), x)
                        for a, b, x in words if m["start"] <= a < m["end"]]
                 m2 = {**m, "end": m["start"] + d}
-                beats = cut_beats(spans, ws2, m["start"], teaser, d + teaser)
+                beats = cut_beats(spans, ws2, m["start"], intro_len, d + intro_len)
                 lay = choose_layout(layout, (meta.get("ab") or {}).get("layout") or {})
+                automatic = layout == "split"
+                if automatic and not triple:
+                    if theme or ambient or _VISUAL.search(scene) or m.get("mood") in ("chase","surprise"):
+                        lay = "full"
+                    elif not m.get("story") and auto_gameplay(scene,m["end"]-m["start"]):
+                        lay = "split"
                 game, credit = None, ""
                 actual_game = None
                 if lay == "split":
                     actual_game = mood_game(m, words) if kind=="auto" else (("minecraft","subway","gta","minecraft")[k%4] if kind=="random" else kind)
-                    game, credit = fetch_gameplay(k, d + teaser, actual_game)
-                    if not game:
+                    try:
+                        game, credit = fetch_gameplay(k, d + intro_len, actual_game)
+                    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+                        if not automatic:
+                            raise
+                        game,credit = None,""
+                    if not game and automatic:
+                        lay,actual_game,credit = "full",None,""
+                    elif not game:
                         raise RuntimeError("Геймплей недоступен. Проверь файлы релиза gameplay или выбери другой дизайн.")
                 # Обычная нарезка без обложки поверх лица. Название и часть остаются в подписи.
                 hook_text = ""
-                total_k = d + teaser
+                total_k = d + intro_len
                 plates = []
                 if m.get("story"):
                     bridge = m.get("bridge") or (f"Дальше · часть {k+1}" if k<len(moments) else "")
@@ -1174,30 +1457,36 @@ def main():
                     if hl and hook:
                         cs = phrase_cues(words, m["start"] + hook[0], m["start"] + hook[1], hl)
                     if hl:
-                        cs += [(a + teaser, b + teaser, x) for a, b, x in
+                        cs += [(a + intro_len, b + intro_len, x) for a, b, x in
                                phrase_cues(ws2, m2["start"], m2["end"], hl)]
                     make_ass(cs, subs, SUB_Y[lay], hook_text,
                              BANNER_TOP + banner["h"] + 80 if banner and banner["when"] == "all" else 330, plates, look)
                 if banner:
-                    banner["at"] = banner_at(ws2, m2, teaser, d + teaser)
+                    banner["at"] = banner_at(ws2, m2, intro_len, d + intro_len)
                 clip = cut_clip(part, m["start"] - start, m["end"] - m["start"], OUT / f"clip_{k:02d}.mp4", subs, game, lay, hook,
                                 banner, style, spans, beats)
                 corrections=[]
                 try:
                     fixes=review_cut(clip,cs,total_k,lay,bool(banner))
+                    if ambient:
+                        fixes = {key:value for key,value in fixes.items() if key not in ("slow","pauses","abrupt")}
                     lay, corrections=correct_cut(clip,fixes,part,start,m,words,spans,style,beats,hook,banner,game,lay,subs,cs,look,
                                                  plates,hook_text,total_k,m.get("story"))
                 except Exception as exc:
                     print("Оставил первую сборку:",type(exc).__name__,flush=True)
                 details = {"duration":round(dur(clip),2),"story":bool(m.get("story")),"corrections":corrections}
-                if actual_game:
+                if theme:
+                    details["rubric"] = theme
+                if actual_game and lay=="split":
                     details["game"]=actual_game
                 rendered += 1
                 if part != audio:
                     part.unlink(missing_ok=True)
                 if game:
                     game.unlink(missing_ok=True)
-                tags = " ".join("#" + t for t in clean_tags(m.get("tags", []), who))
+                series_tag = {THEN_NOW:"тогдаисейчас",BELOW:"подземелья",FINDS:"находки",RISK:"ценаошибки"}.get(theme)
+                labels = ([series_tag] if series_tag else []) + list(m.get("tags") or [])
+                tags = " ".join("#" + t for t in clean_tags(labels, who))
                 if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower():
                     tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
                 part_number = m.get("part", k + part0)
@@ -1278,7 +1567,7 @@ if __name__ == "__main__":
         # каждый стиль монтажа собирается ffmpeg-ом (с тизером и без) и не меняет длину клипа
         import tempfile
         tdir = pathlib.Path(tempfile.mkdtemp())
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30", "-f", "lavfi",
+        _run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30", "-f", "lavfi",
                         "-i", "sine", "-t", "16", "-c:v", "libx264", "-c:a", "aac", str(tdir / "src.mp4")], check=True)
         # темп: тихая пауза 2 с вырезается (остаётся по 0,18 с), громкая (событие без слов) и короткая — нет
         ws = [(10.0, 10.5, "а"), (10.6, 11.0, "б"), (13.0, 13.4, "в"), (16.5, 17.0, "г")]
@@ -1297,7 +1586,7 @@ if __name__ == "__main__":
             spans_ = [(0.0, 4.0), (6.0, 15.0)]
             o = cut_clip(tdir / "src.mp4", 0, 15, tdir / f"{st_}.mp4", layout=("blur", "full")[i % 2],
                          hook=(8.0, 9.5) if i % 2 else None, style=st_, spans=spans_, beats=[2.5, 5.0, 9.0])
-            dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(o)],
+            dur = float(_run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(o)],
                                        capture_output=True, text=True).stdout)
             assert abs(dur - (14.5 if i % 2 else 13)) < 0.2, (st_, dur)
         fl = style_vf("flash", 1.5, 20, [2.0, 3.6, 5.0, 9.0])
