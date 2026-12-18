@@ -633,7 +633,8 @@ def sfx(style: str, teaser: float, total: float, beats=()) -> str:
     hits = [t for t in beats if t > 0.5] if style in ("punch", "flash") else []
     if style == "flash":
         hits = [t for k, t in enumerate(hits) if all(t - u >= 3 for u in hits[:k])]  # как вспышки: не чаще раза в 3 с
-    thump = "+".join(f"gte(t,{t:.2f})*sin(2*PI*(48+90*exp(-(t-{t:.2f})*28))*(t-{t:.2f}))*exp(-(t-{t:.2f})*9)" for t in hits)
+    # Вычисляем только во время удара. Иначе до поздней склейки exp переполняется, 0 * NaN остаётся NaN.
+    thump = "+".join(f"if(between(t,{t:.2f},{t+1:.2f}),sin(2*PI*(48+90*exp(-(t-{t:.2f})*28))*(t-{t:.2f}))*exp(-(t-{t:.2f})*9),0)" for t in hits)
     drone = "0.025*sin(2*PI*55*t)*(0.7+0.3*sin(0.7*t))+0.018*sin(2*PI*82.4*t)" if style in ("film", "doc") else ""
     whoosh = teaser if teaser and style != "doc" else 0.0
     parts = []
@@ -674,7 +675,8 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     src += "".join(f"[vt{j}][at{j}]" for j in range(n)) + f"concat=n={n}:v=1:a=1[sv][sa0];"
     total = sum(e - s for s, e in segs)
     fx = sfx(style, (hook[1] - hook[0]) if hook else 0.0, total, beats)  # до баннера: склейки — на этой шкале времени
-    src += fx + "[sa0][fx]amix=inputs=2:normalize=0:duration=first[sa];" if fx else "[sa0]anull[sa];"
+    src += (fx + "[sa0][fx]amix=inputs=2:normalize=0:duration=first,"
+            "aeval='if(isnan(val(ch)),0,clip(val(ch),-1,1))':c=same[sa];") if fx else "[sa0]anull[sa];"
     # уникальность: каждый клип чуть по-своему приближен, сдвинут и подкрашен — не копия исходника и не близнец соседа
     z, px, py = random.uniform(1.04, 1.1), random.uniform(0.2, 0.8), random.uniform(0.2, 0.8)
     src += (f"[sv]crop=trunc(iw/{z:.3f}/2)*2:trunc(ih/{z:.3f}/2)*2:(iw-ow)*{px:.2f}:(ih-oh)*{py:.2f},"
@@ -954,6 +956,21 @@ def correct_cut(clip, fixes, part, offset, m, words, spans, style, beats, hook, 
     return lay,changes
 
 
+def recovery_moments(request, total, skip):
+    """Повторить только указанные неотправленные фрагменты с исходными номерами."""
+    if not isinstance(request, list) or not 1 <= len(request) <= 10:
+        raise ValueError("Неверный список восстановления")
+    moments = []
+    for number, start, end in request:
+        if not (isinstance(number, int) and 1 <= number <= 999 and 0 <= start < end <= total+.5 and 2 <= end-start <= 95):
+            raise ValueError("Неверный фрагмент восстановления")
+        if any(start < b and end > a for a,b in skip) or any(
+                m["part"] == number or (start < m["end"] and end > m["start"]) for m in moments):
+            raise ValueError("Повтор уже выбранного фрагмента")
+        moments.append(dict(part=number, start=start, end=min(end,total)))
+    return moments
+
+
 def main():
     url = sys.argv[1]
     n = max(1, min(10, int(sys.argv[2]) if len(sys.argv) > 2 else 5))
@@ -999,13 +1016,22 @@ def main():
         skip = [(float(s), float(e)) for s, e in (meta.get("skip") or [])][:40]
         part0 = int(meta.get("part0") or 0)
         windows = [(0.0, total)] if total <= 600 else hot_windows(loud, n + len(skip) // 2)  # с запасом: часть занята
+        recovery = recovery_moments(meta["recover"],total,skip) if "recover" in meta else []
+        if recovery:
+            windows = [(m["start"],m["end"]) for m in recovery]
         try:
             segs, words = transcribe(audio, windows)
         except Exception as exc:
             print("Распознавание недоступно:", type(exc).__name__, flush=True)
             segs, words = [], []
             say("⚠️ Распознавание недоступно. Нарежу по звуку без субтитров.")
-        moments = pick(segs, loud, n, lmin, lmax, f"{title} — {who}", skip) if segs else []
+        if recovery:
+            moments = recovery
+            for m in moments:
+                line = next((x[2] for x in segs if m["start"] <= x[0] < m["end"] and x[2].strip()), title)
+                m["title"] = human(line)[:75] or title[:75]
+        else:
+            moments = pick(segs, loud, n, lmin, lmax, f"{title} — {who}", skip) if segs else []
         if not moments and total >= 3:
             # Короткий исходник, музыка или отсутствие речи. Не повторяем интервалы продолжения.
             size = min(total, max(lmin, min(lmax, total / n)))
@@ -1019,8 +1045,8 @@ def main():
             moments.sort(key=lambda m: m["start"])
         if not moments:
             raise RuntimeError("Слишком короткое видео или нет новых свободных отрезков.")
-        triple = str(meta.get("versions")) == "3"
-        if meta.get("story") and not triple:
+        triple = not recovery and str(meta.get("versions")) == "3"
+        if meta.get("story") and not triple and not recovery:
             chapters = story_parts(segs,moments,total,n,lmax,skip)
             if chapters:
                 moments=chapters
@@ -1045,7 +1071,7 @@ def main():
                     part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
                     start = part_start(part, audio, max(0.0, m["start"] - 6))
                 first = next((w[0] for w in words if m["start"] - 0.2 <= w[0] <= m["start"] + 1.5), None)
-                if first is not None and not m.get("story"):  # первый кадр — сразу первое слово, без вдоха и паузы
+                if first is not None and not recovery and not m.get("story"):  # первый кадр — сразу первое слово, без вдоха и паузы
                     m["start"] = max(0.0, first - 0.05)
                 d = m["end"] - m["start"]
                 # эксперимент: бот сравнит просмотры и удержание по вариантам начала. Жребий, а не k % 3: иначе начало,
@@ -1124,7 +1150,8 @@ def main():
                 tags = " ".join("#" + t for t in clean_tags(m.get("tags", []), who))
                 if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower():
                     tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
-                head_line = m["title"] + (f" (часть {k + part0})" if len(moments) > 1 or part0 else "")  # серия: смотрят следующую часть
+                part_number = m.get("part", k + part0)
+                head_line = m["title"] + (f" (часть {part_number})" if len(moments) > 1 or part0 or recovery else "")
                 if triple:
                     head_line = m["title"]
                 cap = f"{head_line}\n\n{tags}" + (f"\n{credit}" if credit else "")  # без описания: длинный текст для продвижения выдаёт нейросеть (решение владельца)
