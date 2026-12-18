@@ -22,7 +22,7 @@ import urllib.request
 
 OUT = pathlib.Path("out")
 LENGTHS = {"short": (12, 25), "mid": (20, 40), "long": (55, 90)}  # короче — больше досматривают до конца
-W, H, MID = 1080, 1920, 960  # кадр 9:16; верх — видео, низ — залипалка, субтитры на стыке
+W, H, MID = 1080, 1920, 1152  # кадр 9:16; верх — видео, низ — залипалка, субтитры на стыке
 # Геймплей CC BY (YouTube не пускает серверы GitHub, поэтому 720p-копии лежат в релизе «gameplay» репозитория,
 # в Actions кэшируются в gameplay/): (файл в релизе, автор)
 GAMEPLAY = [("game1.mp4", "GameplaysForFree"), ("game2.mp4", "Kaiju - No Copyright Gameplay"),
@@ -218,9 +218,9 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                          "по сути момента, без лжи; форма у моментов РАЗНАЯ: вопрос («что охрана нашла в бункере?»), "
                          "живая реплика из момента в кавычках, короткая реакция («мы такого не ждали»), просто где это.\n"
                          "style — монтаж под настроение момента: punch — экшен, погоня, ссора, быстрая речь (быстрый темп, "
-                         "крупный план на каждой фразе); film — атмосфера, жуткое или красивое место, тишина (медленно, "
-                         "кино-полосы, паузы не режем); doc — находка, факт, рассказ (камера в руке, почти ч/б); flash — "
-                         "смешное, неожиданное, реакция (вспышки на склейках); clean — остальное. "
+                         "короткие акценты на склейках); film — атмосфера, жуткое или красивое место, тишина (медленно, "
+                         "мягкая цветокоррекция, длинные паузы); doc — находка, факт, рассказ (спокойная камера, сдержанный цвет); flash — "
+                         "смешное, неожиданное, реакция (динамичные крупные планы); clean — остальное. "
                          "У соседних моментов — разные стили.\n"
                          "Упаковка для нового канала (цель — охват и подписки; зритель НЕ видел исходник, его, канал и автора "
                          "не упоминай), на языке видео. Зрители сразу видят и не любят текст, написанный нейросетью, поэтому "
@@ -336,6 +336,17 @@ def cues(words, t0, t1, hl="&H00E5FF&", up=True) -> list[tuple[float, float, str
     """Субтитры по 1–3 слова в одну строку; текущее слово подсвечено. Время — от начала клипа.
     Надписи не накладываются (иначе текст дёргается), короткие паузы между ними не мигают."""
     ws = [(max(0.0, a - t0), min(t1, b) - t0, w) for a, b, w in words if b > t0 + 0.05 and a < t1 - 0.05]
+    merged = []
+    for start, end, word in ws:
+        word=word.strip()
+        if not word:
+            continue
+        if merged and start-merged[-1][1] < .3 and re.match(r"^[-‑][а-яёА-ЯЁ]",word):
+            first,_,left=merged[-1]
+            merged[-1]=(first,end,left+word)
+        else:
+            merged.append((start,end,word))
+    ws=merged
     groups, cur = [], []
     for w in ws:
         if cur and (len(cur) == 3 or len(" ".join(x[2] for x in cur)) + 1 + len(w[2]) > 16 or w[0] - cur[-1][1] > 0.45 or cur[-1][2][-1:] in ".?!,"):
@@ -346,14 +357,12 @@ def cues(words, t0, t1, hl="&H00E5FF&", up=True) -> list[tuple[float, float, str
     out = []
     for g in groups:
         for i, (a, b, _) in enumerate(g):
-            end = g[i + 1][0] if i + 1 < len(g) else b + 0.25
+            end = g[i + 1][0] if i + 1 < len(g) else min(t1-t0, b + 0.25)
             def paint(j, word):
                 clean = re.sub(r"[{}\\]", "", word)
                 shown = clean.upper() if up else clean
                 if j != i:
                     return shown
-                if re.search(r"!|^(вау|жесть|шок|беги|срочно|опасно|никогда|вдруг|стоп|смотри|wow|stop)\b", clean, re.I):
-                    return r"{\c&H429AFF&\fscx118\fscy118\t(0,140,\fscx100\fscy100)}" + shown + r"{\c&HFFFFFF&\fscx100\fscy100}"
                 return "{\\c" + hl + "}" + shown + "{\\c&HFFFFFF&}"
             text = " ".join(paint(j, x) for j, (_, _, x) in enumerate(g))
             out.append((a, end, text))
@@ -441,32 +450,103 @@ def human(text: str) -> str:
     return re.sub(r"\s{2,}", " ", re.sub(r"(?<![.!?])\.$", "", text.strip())).strip()
 
 
-def make_ass(cs, path, y, hook_text="", hook_y=330, facts=(), look=None):
-    """Субтитры cs, крупный вопрос-крючок с первого кадра и плашки контекста facts=[(начало, конец, текст)] — там же,
-    где крючок (под вкладками TikTok или под баннером). look — вид субтитров стиля монтажа (SUB_LOOK): размер, обводка
-    или плашка, «вылет» новой фразы (слово выскакивает крупнее и садится за 0,12 с)."""
-    t = lambda s: f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:05.2f}"  # noqa: E731
-    look = look or {"size": 82, "outline": 7, "box": False, "pop": False}
-    sub = (f"Style: S,DejaVu Sans,{look['size']},&H00FFFFFF,&H{'70' if look['box'] else '00'}000000,&H80000000,-1,"
-           f"{3 if look['box'] else 1},{look['outline']},{0 if look['box'] else 3},5,60,60,0\n")
-    lines, prev = [], ""
-    for a, b, x in cs:
-        plain = re.sub(r"\{[^}]*\}", "", x)
-        pop = "\\fscx120\\fscy120\\t(0,120,\\fscx100\\fscy100)" if look["pop"] and plain != prev else ""
-        lines.append(f"Dialogue: 0,{t(a)},{t(b)},S,{{\\pos(540,{y}){pop}}}{x}\n")
-        prev = plain
-    top = f"Dialogue: 1,{t(0)},{t(2.5)},T,{{\\pos(540,{hook_y})\\fad(0,250)}}{hook_text}\n" if hook_text else ""  # крючок с 1-го кадра
-    top += "".join(f"Dialogue: 1,{t(a)},{t(b)},F,{{\\pos(540,{hook_y})\\fad(200,200)}}{x}\n" for a, b, x in facts)
-    path.write_text("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n\n[V4+ Styles]\n"
-                    "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, "
-                    "Shadow, Alignment, MarginL, MarginR, MarginV\n"
-                    + sub +
-                    "Style: T,DejaVu Sans,76,&H00FFFFFF,&H40000000,&H00000000,-1,3,14,0,5,90,90,0\n"  # 3 — плашка цвета обводки
-                    "Style: F,DejaVu Sans,48,&H00FFFFFF,&H60000000,&H00000000,-1,3,12,0,5,90,90,0\n\n[Events]\n"
-                    "Format: Layer, Start, End, Style, Text\n" + top + "".join(lines), encoding="utf-8")
+def field_label(text):
+    for pattern, label in [
+        ("припят|pripyat","ПРИПЯТЬ"), ("чернобыл|чорнобил|чаэс|чзо|chernobyl","ЧЕРНОБЫЛЬ"),
+        ("бункер|убежищ|bunker","БУНКЕРЫ"), ("диггер|катакомб|подзем|коллектор|тоннел|штольн|люк","ПОД ЗЕМЛЁЙ"),
+        ("заброш|урбекс|urbex|abandoned","ЗАБРОШЕННЫЕ МЕСТА")]:
+        if re.search(pattern, text, re.I):
+            return label
+    return ""
 
 
-SUB_Y = {"split": MID, "blur": 1500, "full": 1400}  # где субтитры в каждом дизайне
+def ass_width(text, size):
+    # Оценка ширины жирной кириллицы в libass с запасом под подмену шрифта.
+    return size * sum(.31 if ch in " !.,:;Іi'|" else .94 if ch in "ЖШЩЮМФЫW@" else
+                      .68 if ch.isupper() else .57 for ch in text)
+
+
+def make_ass(cs, path, y, hook_text="", hook_y=330, facts=(), look=None, *, label="", part=0,
+             divider=None, duration=0, font="DejaVu Sans"):
+    """Титры и подписи в координатах вертикального видео. Текст не заходит под кнопки справа."""
+    look = look or {"size":82,"outline":5}
+    def stamp(value):
+        seconds, cc = divmod(max(0,round(value*100)),100)
+        return f"{seconds//3600}:{seconds//60%60:02d}:{seconds%60:02d}.{cc:02d}"
+    def safe(value):
+        return " ".join(re.sub(r"[{}\\]", "", str(value)).split())
+    font = re.sub(r"[,\r\n]", "", font)
+    lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920",
+             "ScaledBorderAndShadow: yes", "WrapStyle: 2", "", "[V4+ Styles]",
+             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+             f"Style: S,{font},{look['size']},&H00FFFFFF,&H00FFFFFF,&H000D0C09,&H88000000,-1,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1",
+             "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+    def draw(layer,a,b,tags,text):
+        if b>a:
+            lines.append(f"Dialogue: {layer},{stamp(a)},{stamp(b)},S,,0,0,0,,{{{tags}}}{text}")
+    def rect(a,b,x,y,w,h,c,alpha="00",extra="",slant=0):
+        draw(0,a,b,fr"\an7\pos({x},{y})\p1\1c&H{c}&\1a&H{alpha}&{extra}",
+             f"m {slant} 0 l {w+slant} 0 {w} {h} 0 {h}")
+    gold="37C4FF"
+    if divider and duration>0:
+        rect(0,duration,0,divider-3,W,6,"14110C")
+        rect(0,duration,0,divider-3,W,6,gold,extra=fr"\fscx0.1\t(0,{round(duration*1000)},\fscx100)")
+    def heading(a,b,raw,main):
+        value=safe(raw)
+        if not value:
+            return
+        text=value.upper() if main else value
+        size=76 if main else 51
+        if len(text)>68:
+            text=text[:66].rsplit(" ",1)[0]+"…"
+        rows=[text]
+        if ass_width(text,size)>795 and " " in text:
+            words=text.split()
+            splits=[(" ".join(words[:k])," ".join(words[k:])) for k in range(1,len(words))]
+            rows=list(min(splits,key=lambda p:max(ass_width(x,size) for x in p)))
+        size=max(24,min(size,int(792/max(ass_width(r,1) for r in rows))))
+        lineh=round(size*.99)
+        tag = "   /   ".join(x for x in (safe(label), f"ЧАСТЬ {part:02d}" if part else "") if x) if main else ""
+        top=max(160,hook_y-135 if hook_y<=330 else hook_y-52)
+        header=56 if tag else 0
+        height=header+lineh*len(rows)+38
+        width=min(866,round(max([ass_width(r,size) for r in rows]+[ass_width(tag,32)+58+len(tag)])+66))
+        if top+height>y-92:
+            return
+        fade=r"\fad(75,190)"
+        rect(a,b,56,top,width,height,"15120E","28",fade)
+        rect(a,b,56,top,7,height,gold,"00",fade)
+        if tag:
+            for dx in (0,14,28):
+                rect(a,b,91+dx,top+25,8,24,gold,"00",fade,8)
+            draw(1,a,b,fr"\an4\pos(150,{top+37})\fs32\fsp1\1c&H{gold}&{fade}",tag)
+        for i,row in enumerate(rows):
+            cy=top+header+19+i*lineh+lineh//2
+            draw(1,a,b,fr"\an4\move(102,{cy},89,{cy},0,180)\fs{size}{fade}",row)
+    if not hook_text and label:
+        hook_text, label = label, ""
+    heading(0,2.7,hook_text,True)
+    for a,b,x in facts:
+        heading(max(a,2.8) if hook_text else a,b,x,False)
+    prev=""
+    for a,b,x in cs:
+        plain=re.sub(r"\{[^}]*\}","",x)
+        if not plain.strip():
+            continue
+        size=min(look["size"],max(20,int(830/ass_width(plain,1))))
+        pop=r"\fscx96\fscy96\t(0,95,\fscx100\fscy100)" if look.get("pop") and plain!=prev else ""
+        border=min(6,look["outline"])
+        tags=fr"\an5\pos(500,{y})\fs{size}\bord{border}\shad3\blur0.65{pop}"
+        if look.get("box"):
+            # Полупрозрачная плашка для особо пёстрой съёмки.
+            width=round(ass_width(plain,size))+36
+            rect(a,b,500-width//2,y-size//2-8,width,size+16,"12100C","49")
+        draw(3,a,b,tags,x)
+        prev=plain
+    path.write_text("\n".join(lines)+"\n",encoding="utf-8")
+
+
+SUB_Y = {"split": MID-78, "blur": 1370, "full": 1340}  # где субтитры в каждом дизайне
 # баннер рекламодателя: ниже вкладок TikTok (верх ~130 px) и выше кнопок справа и подписи снизу — интерфейс его не закрывает;
 # площадь не меньше 1/6 экрана (правило Botara, у остальных бирж требования мягче)
 BANNER_TOP, BANNER_AREA = 150, 1 / 6
@@ -595,35 +675,39 @@ def cut_beats(spans, ws, t0, teaser, total) -> list[float]:
     return out
 
 
-def style_vf(style: str, teaser: float, total: float, beats=()) -> str:
-    """[sv2] → [sv3], время не меняется. punch — «вторая камера»: крупный план переключается на каждой склейке, тизер
-    крупно; flash — вспышка и толчок приближения на склейках (не чаще раза в 3 с), сочный цвет; film — медленный дрейф
-    камеры, кино-полосы, холодный тон, зерно, затемнение после тизера; doc — дрожь в руке, почти ч/б, зерно; clean — как есть."""
-    cut = (f"drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='between(t,{teaser - 0.06:.2f},{teaser + 0.08:.2f})'," if teaser
-           else "")  # затемнение-склейка после тизера
-    zoom = "crop=trunc(iw/2.36)*2:trunc(ih/2.36)*2:(iw-ow)/2:(ih-oh)*0.4,scale=trunc(iw*0.59)*2:trunc(ih*0.59)*2"  # ×1.18
-    if style == "punch":
-        flip = "+".join(f"gte(t,{t:.2f})" for t in ([teaser] if teaser else []) + list(beats))
-        return (f"[sv2]eq=contrast=1.06:saturation=1.1,split[p0][p1];[p1]{zoom}[pz];"
-                f"[p0][pz]overlay=0:0:enable='mod({1 if teaser else 0}+{flip or 0},2)'[sv3];")
-    if style == "flash":
-        hits = []
-        for t in ([teaser] if teaser else []) + list(beats):
-            if not hits or t - hits[-1] >= 3:
+def shot_grade(path, start):
+    """Оценка экспозиции по миниатюре сцены, постоянная коррекция на весь фрагмент."""
+    try:
+        pixels = subprocess.check_output(["ffmpeg","-v","error","-ss",str(max(0,start)),"-i",str(path),
+                    "-frames:v","1","-vf","scale=96:54:flags=area,format=gray","-f","rawvideo","-"],
+                    timeout=15,stderr=subprocess.DEVNULL)
+        if len(pixels)==96*54:
+            luma=sorted(pixels)
+            if luma[-100]>32 and luma[len(luma)//2]<62:
+                return "eq=gamma=1.17:gamma_weight=0.78:contrast=1.01:saturation=1.03"
+            if luma[len(luma)//2]>168:
+                return "eq=gamma=0.95:contrast=0.98:saturation=1.02"
+    except (OSError,subprocess.SubprocessError):
+        pass
+    return "eq=contrast=1.025:saturation=1.035:gamma=1.025"
+
+
+def style_vf(style, teaser, total, beats=()):
+    """Одна палитра для серии. Подчёркиваем монтаж без белых вспышек и тряски."""
+    if style in ("punch","flash"):
+        cuts = ([teaser] if teaser else []) + list(beats)
+        hits=[]
+        for t in cuts:
+            if .45<t<total-.8 and (not hits or t-hits[-1]>=3.5):
                 hits.append(t)
-        on = "+".join(f"between(t,{t:.2f},{t + 0.08:.2f})" for t in hits) or "0"
-        bump = "+".join(f"between(t,{t:.2f},{t + 0.35:.2f})" for t in hits) or "0"
-        return (f"[sv2]eq=saturation=1.25:contrast=1.07,split[p0][p1];[p1]{zoom}[pz];[p0][pz]overlay=0:0:enable='{bump}',"
-                f"drawbox=x=0:y=0:w=iw:h=ih:color=white@0.8:t=fill:enable='{on}'[sv3];")
-    if style == "film":
-        return (f"[sv2]crop=trunc(iw/2.18)*2:trunc(ih/2.18)*2:x='(iw-ow)*(0.1+0.8*t/{max(total, 1):.2f})':y='(ih-oh)/2',"
-                "colorbalance=rs=-0.07:gs=-0.01:bs=0.08:rh=0.05:bh=-0.04,eq=contrast=1.12:saturation=0.8,vignette=PI/5,"
-                f"noise=alls=6:allf=t,{cut}drawbox=x=0:y=0:w=iw:h=ih*0.08:color=black:t=fill,"
-                "drawbox=x=0:y=ih*0.92:w=iw:h=ih*0.08:color=black:t=fill[sv3];")
-    if style == "doc":
-        return (f"[sv2]crop=trunc(iw/2.12)*2:trunc(ih/2.12)*2:x='(iw-ow)*(0.5+0.28*sin(1.9*t)+0.14*sin(5.3*t))':"
-                f"y='(ih-oh)*(0.5+0.24*sin(1.4*t+1)+0.12*sin(4.1*t))',hue=s=0.3,eq=contrast=1.12:brightness=0.02,"
-                f"noise=alls=14:allf=t+u,{cut}vignette=PI/6[sv3];")
+        if hits:
+            on="+".join(f"between(t,{t:.3f},{t+.74:.3f})" for t in hits)
+            return ("[sv2]split[base][close];[close]crop=trunc(iw/2.12)*2:trunc(ih/2.12)*2,"
+                    f"scale=ceil(iw*0.531)*2:ceil(ih*0.531)*2[push];[base][push]overlay=(W-w)/2:(H-h)/2:enable='{on}'[sv3];")
+    if style=="film":
+        return "[sv2]colorbalance=rs=-0.025:bs=0.03:rh=0.035:bh=-0.025,eq=saturation=0.96[sv3];"
+    if style=="doc":
+        return "[sv2]eq=saturation=0.91:contrast=1.01[sv3];"
     return "[sv2]null[sv3];"
 
 
@@ -677,22 +761,21 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     fx = sfx(style, (hook[1] - hook[0]) if hook else 0.0, total, beats)  # до баннера: склейки — на этой шкале времени
     src += (fx + "[sa0][fx]amix=inputs=2:normalize=0:duration=first,"
             "aeval='if(isnan(val(ch)),0,clip(val(ch),-1,1))':c=same[sa];") if fx else "[sa0]anull[sa];"
-    # уникальность: каждый клип чуть по-своему приближен, сдвинут и подкрашен — не копия исходника и не близнец соседа
-    z, px, py = random.uniform(1.04, 1.1), random.uniform(0.2, 0.8), random.uniform(0.2, 0.8)
-    src += (f"[sv]crop=trunc(iw/{z:.3f}/2)*2:trunc(ih/{z:.3f}/2)*2:(iw-ow)*{px:.2f}:(ih-oh)*{py:.2f},"
-            f"eq=contrast={random.uniform(1.02, 1.07):.3f}:saturation={random.uniform(1.04, 1.14):.3f}:"
-            f"brightness={random.uniform(-0.02, 0.03):.3f}[sv2];") + style_vf(style, (hook[1] - hook[0]) if hook else 0.0, total, beats)
-    if game and layout == "split":
+    grade = shot_grade(part, a+min(d/3,1.4))
+    src += f"[sv]{grade}[sv2];" + style_vf(style, (hook[1]-hook[0]) if hook else 0., total, beats)
+    if game and layout=="split":
         vf = (f"[sv3]scale={W}:{MID}:force_original_aspect_ratio=increase,crop={W}:{MID},setsar=1,fps=30[t];"
-              f"[1:v]scale={W}:{H - MID}:force_original_aspect_ratio=increase,crop={W}:{H - MID},setsar=1,fps=30[b];[t][b]vstack")
-    elif layout == "full":
+              f"[1:v]scale={W}:{H-MID}:force_original_aspect_ratio=increase,crop={W}:{H-MID},setsar=1,fps=30,"
+              "eq=saturation=0.80:brightness=-0.045[b];[t][b]vstack=shortest=1")
+    elif layout=="full":
         vf = f"[sv3]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30"
-    else:  # видео чуть крупнее кадра: края с чужими логотипами уходят за экран
-        vf = (f"[sv3]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30,setsar=1[bg];"
-              f"[b]scale={round(W * 1.15)}:-2,crop={W}:ih*0.88,setsar=1[fg];[bg][fg]overlay=0:(H-h)/2,fps=30")
-    # рывок-зум первых 0,45 с (кадр «влетает» — глазу есть за что зацепиться) и резкость; субтитры поверх — не дёргаются
-    vf += (f",zoompan=z='if(lt(in,14),1.22-0.22*in/14,1)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={W}x{H}:fps=30,"
-           "unsharp=5:5:0.6:5:5:0")
+    else:
+        # Сохраняем края широких планов. Затемняем фон, чтобы не конкурировал с объектом.
+        vf = (f"[sv3]split[a][b];[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
+              f"gblur=sigma=14,eq=brightness=-0.17:saturation=0.62,scale={W}:{H},setsar=1[bg];"
+              f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];"
+              "[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=30")
+    vf += ",unsharp=5:5:0.32:5:5:0"
     vf = src + vf + (f",ass={pathlib.Path(subs).as_posix()}" if subs else "")  # баннер — поверх субтитров
     sound = "[sa]"
     if banner:
@@ -945,7 +1028,8 @@ def correct_cut(clip, fixes, part, offset, m, words, spans, style, beats, hook, 
                 corrected.append((clock(x),clock(y),text))
         make_ass(corrected,subs,SUB_Y[lay],hook_text,
                  BANNER_TOP+banner["h"]+80 if banner and banner["when"]=="all" else 330,
-                 [(clock(x),clock(y),label) for x,y,label in plates if clock(y)>clock(x)],look)
+                 [(clock(x),clock(y),label) for x,y,label in plates if clock(y)>clock(x)],look,
+                 label=look.get("label",""),part=look.get("part",0),divider=MID if game else None,duration=new_total)
     if banner:
         banner={**banner,"at":clock(banner["at"])}
     second=OUT/"revision.mp4"
@@ -1108,7 +1192,12 @@ def main():
                     game, credit = fetch_gameplay(k, d + teaser, actual_game)
                     if not game:
                         raise RuntimeError("Геймплей недоступен. Проверь файлы релиза gameplay или выбери другой дизайн.")
-                hook_text = re.sub(r"[{}\\]", "", m.get("hook_text", ""))
+                hook_text = re.sub(r"[{}\\]", "", m.get("hook_text") or m.get("title",""))[:65]
+                if not m.get("hook_text") and words and opening(words,m,None,"").lower().startswith(hook_text.lower()[:15]):
+                    # При недоступном ИИ не дублируем первую реплику в заголовке.
+                    clean_title = re.split(r"[|#☢]|\s[-–—]\s",title)[0]
+                    clean_title = re.sub(r"[^\w\s.,!?:«»()-]", "",clean_title).strip()
+                    hook_text = clean_title if field_label(clean_title) and len(clean_title)<=55 else ""
                 total_k, facts = d + teaser, m.get("facts") or []
                 plates = [(3.0, 6.5, facts[0])] if facts else []  # контекст после крючка; второй — во второй половине
                 plates += [(round(total_k * 0.62, 2), round(total_k * 0.62 + 3.5, 2), facts[1])] if len(facts) > 1 and total_k >= 20 else []
@@ -1121,13 +1210,16 @@ def main():
                 if subs:
                     cs = []
                     look = SUB_LOOK[style]  # субтитры — часть стиля: размер, регистр, подсветка, плашка, «вылет» слова
-                    hk = COLORS[random.choice(look["colors"] or list(COLORS))]
-                    up = look["up"] if look["up"] is not None else random.random() < 0.6
+                    look={**look,"label":field_label(title+" "+hook_text),
+                          "part":m.get("part",k+part0) if len(moments)>1 and not triple or part0 or recovery else 0}
+                    hk = "&H37C4FF&" if hl==COLORS["yellow"] else hl
+                    up = look["up"] if look["up"] is not None else True
                     if hl and hook:  # субтитры тизера, затем всего момента со сдвигом
                         cs = [(a, min(b, teaser), x) for a, b, x in cues(words, m["start"] + hook[0], m["start"] + hook[1], hk, up)]
                     cs += [(a + teaser, b + teaser, x) for a, b, x in cues(ws2, m2["start"], m2["end"], hk, up)] if hl else []
                     make_ass(cs, subs, SUB_Y["split" if game else lay if lay == "full" else "blur"], hook_text,
-                             BANNER_TOP + banner["h"] + 80 if banner and banner["when"] == "all" else 330, plates, look)  # крючок под баннером
+                             BANNER_TOP + banner["h"] + 80 if banner and banner["when"] == "all" else 330, plates, look, label=look["label"], part=look["part"],
+                             divider=MID if game else None, duration=total_k)
                 if banner:
                     banner["at"] = banner_at(ws2, m2, teaser, d + teaser)
                 clip = cut_clip(part, m["start"] - start, m["end"] - m["start"], OUT / f"clip_{k:02d}.mp4", subs, game, lay, hook,
@@ -1251,12 +1343,12 @@ if __name__ == "__main__":
                                        capture_output=True, text=True).stdout)
             assert abs(dur - (14.5 if i % 2 else 13)) < 0.2, (st_, dur)
         fl = style_vf("flash", 1.5, 20, [2.0, 3.6, 5.0, 9.0])
-        assert "between(t,1.50,1.58)+between(t,5.00,5.08)+between(t,9.00,9.08)" in fl, fl  # не чаще раза в 3 с
-        assert "mod(1+gte(t,1.50)+gte(t,4.00),2)" in style_vf("punch", 1.5, 20, [4.0]) and style_vf("x", 0, 9) == "[sv2]null[sv3];"
+        assert "between(t,1.500,2.240)+between(t,5.000,5.740)+between(t,9.000,9.740)" in fl, fl  # не чаще раза в 3 с
+        assert "between(t,1.500,2.240)" in style_vf("punch", 1.5, 20, [4.0]) and style_vf("x", 0, 9) == "[sv2]null[sv3];"
         p = tdir / "s.ass"
         make_ass([(0, 1, "{\\c&H00E5FF&}РАЗ{\\c&HFFFFFF&} ДВА"), (1, 2, "РАЗ {\\c&H00E5FF&}ДВА{\\c&HFFFFFF&}"), (2, 3, "ТРИ")],
                  p, 1500, look=SUB_LOOK["punch"])
-        assert p.read_text(encoding="utf-8").count("\\fscx120") == 2 and ",94,&H00FFFFFF" in p.read_text(encoding="utf-8")
+        assert p.read_text(encoding="utf-8").count("\\fscx96") == 2 and ",94,&H00FFFFFF" in p.read_text(encoding="utf-8")
         assert clean_tags(["заброшенныйбункерссср", "сталкер"]) == ["сталкер", *FILL_TAGS[:5]]  # длинная склейка — почерк нейросети
         assert len(clean_tags([f"t{i}" for i in range(12)])) == 9
         assert human("Припять — нас поймала охрана… «Стоять!» 😱🔥.") == "Припять - нас поймала охрана... \"Стоять!\" 😱"
@@ -1277,7 +1369,8 @@ if __name__ == "__main__":
         tmp = pathlib.Path(tempfile.mkdtemp())
         make_ass([(0.0, 1.0, "РАЗ")], tmp / "s.ass", 960, "Что нашли?", 330, [(3.0, 6.5, "Припять, 3 км от ЧАЭС")])
         ass = (tmp / "s.ass").read_text(encoding="utf-8")
-        assert "0:00:03.00,0:00:06.50,F,{\\pos(540,330)\\fad(200,200)}Припять" in ass and ",T,{\\pos(540,330)" in ass, ass
+        assert any("0:00:03.00,0:00:06.50" in line and line.endswith("Припять, 3 км от ЧАЭС") for line in ass.splitlines())
+        assert any("0:00:00.00,0:00:02.70" in line and line.endswith("ЧТО НАШЛИ?") for line in ass.splitlines())
         # тизер по картинке: Gemini выбрал кадр 2 → с ближайшего слова ~2 с; без ответа — None
         OUT, saved = tmp, gemini
         os.environ["GEMINI_KEY"] = "test"
