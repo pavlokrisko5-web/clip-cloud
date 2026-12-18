@@ -239,7 +239,10 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                          "score — честный прогноз, как зайдёт в TikTok: 9-10 — возможный хит, 7-8 — сильный, 5-6 — средний, "
                          "1-4 — слабый (начало не цепляет или нет развязки). Не завышай: слабые мы не публикуем.\n"
                          + learn +
-                         'Ответ — JSON-массив [{"start": секунды, "end": секунды, "hook_start": секунды, "hook_end": секунды, '
+                         "retention3 — твоя субъективная оценка доли зрителей в процентах на третьей секунде (0–100), "
+                         "reason — конкретная причина оценки по первой реплике и развязке, до 100 знаков. "
+                         "mood — одно из calm, chase, surprise. "
+                         'Ответ — JSON-массив [{"retention3": число, "reason": "...", "mood": "...", "start": секунды, "end": секунды, "hook_start": секунды, "hook_end": секунды, '
                          '"hook_text": "...", "style": "...", "title": "...", "tags": [...], "facts": [...], "score": 1-10}].\n'
                          + lines)
             out = []
@@ -254,6 +257,8 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                                 "tags": [t for t in tags if t], "hook": (num("hook_start"), num("hook_end")),
                                 "hook_text": human(str(m.get("hook_text") or ""))[:60], "facts": [human(f) for f in facts if f],
                                 "style": str(m.get("style") or "").strip().lower(),
+                                "reason": str(m.get("reason") or "")[:120], "mood": str(m.get("mood") or ""),
+                                "retention3": round(float(m["retention3"])) if isinstance(m.get("retention3"), (float,int)) and 0 <= m["retention3"] <= 100 else None,
                                 "rating": max(1.0, min(10.0, num("score"))) if m.get("score") else None})
                 if len(out) >= n:
                     break
@@ -284,6 +289,26 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
 GAME_KIND = {"minecraft": (0, 3), "subway": (1,), "gta": (2,)}  # индексы в GAMEPLAY
 
 
+def mood_game(moment, words):
+    mood = str(moment.get("mood") or "").lower()
+    if mood in ("calm", "chase", "surprise"):
+        return {"calm": "minecraft", "chase": "gta", "surprise": "subway"}[mood]
+    line = str(moment.get("title", "")) + " " + " ".join(w for a,b,w in words if moment["start"] <= a < moment["end"])
+    if re.search("погон|бег[иу]|скорост|взрыв|гонк|дрифт|машин", line, re.I):
+        return "gta"
+    return "subway" if re.search("!|неожидан|вдруг|вау|шок|смешн|ахах", line, re.I) else "minecraft"
+
+
+def choose_layout(layout, weights):
+    if layout == "gameplay":
+        return "split"
+    if layout in ("full", "blur"):
+        return layout
+    # Старое значение split в настройках означает автоматический выбор.
+    odds = [max(0., float(weights.get(key, 1))) for key in ("blur", "full")]
+    return random.choices(("blur", "full"), odds if sum(odds) else None)[0]
+
+
 def fetch_gameplay(k, d, kind="random") -> tuple[pathlib.Path | None, str]:
     """Случайный кусок геймплея нужной длины (только картинка, 720p); нет файла — клип без залипалки."""
     pool = GAME_KIND.get(kind) or range(len(GAMEPLAY))
@@ -294,9 +319,9 @@ def fetch_gameplay(k, d, kind="random") -> tuple[pathlib.Path | None, str]:
             GAME_DIR.mkdir(exist_ok=True)
             aid = next(a["id"] for a in json.loads(gh(f"{API}/tags/gameplay"))["assets"] if a["name"] == name)
             asset(aid, f)
-        a = random.uniform(5, max(6, dur(f) - d - 5))
+        a = random.uniform(0, max(0, dur(f) - d - 1))
         seg = OUT / f"game{k}.mp4"
-        ff("-ss", f"{a:.2f}", "-t", f"{d + 1:.2f}", "-i", f, "-an", "-c", "copy", seg)
+        ff("-stream_loop", "-1", "-ss", f"{a:.2f}", "-i", f, "-t", f"{d + 1:.2f}", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", seg)
         return seg, f"Геймплей: {who} (CC BY)"
     except Exception as e:  # noqa: BLE001
         print("  геймплей не скачался:", type(e).__name__, flush=True)
@@ -321,8 +346,15 @@ def cues(words, t0, t1, hl="&H00E5FF&", up=True) -> list[tuple[float, float, str
     for g in groups:
         for i, (a, b, _) in enumerate(g):
             end = g[i + 1][0] if i + 1 < len(g) else b + 0.25
-            text = " ".join(("{\\c" + hl + "}" + (x.upper() if up else x) + "{\\c&HFFFFFF&}") if j == i else (x.upper() if up else x)
-                            for j, (_, _, x) in enumerate(g))
+            def paint(j, word):
+                clean = re.sub(r"[{}\\]", "", word)
+                shown = clean.upper() if up else clean
+                if j != i:
+                    return shown
+                if re.search(r"!|^(вау|жесть|шок|беги|срочно|опасно|никогда|вдруг|стоп|смотри|wow|stop)\b", clean, re.I):
+                    return r"{\c&H429AFF&\fscx118\fscy118\t(0,140,\fscx100\fscy100)}" + shown + r"{\c&HFFFFFF&\fscx100\fscy100}"
+                return "{\\c" + hl + "}" + shown + "{\\c&HFFFFFF&}"
+            text = " ".join(paint(j, x) for j, (_, _, x) in enumerate(g))
             out.append((a, end, text))
     for i in range(len(out) - 1):
         a, b, x = out[i]
@@ -621,7 +653,10 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     идёт дальше с того же места — зритель ничего не пропускает."""
     segs = ([hook] if hook else []) + (spans or [(0.0, d)])
     n = len(segs)
-    src = f"[0:v]split={n}" + "".join(f"[v{j}]" for j in range(n)) + f";[0:a]asplit={n}" + "".join(f"[a{j}]" for j in range(n)) + ";"
+    has_audio = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                                         "stream=index", "-of", "csv=p=0", str(part)]).strip()
+    audio_input = "[0:a]" if has_audio else f"anullsrc=r=48000:cl=stereo:d={d:.3f},"
+    src = f"[0:v]split={n}" + "".join(f"[v{j}]" for j in range(n)) + f";{audio_input}asplit={n}" + "".join(f"[a{j}]" for j in range(n)) + ";"
     for j, (s, e) in enumerate(segs):  # короткое затухание звука на стыках — без щелчков
         src += (f"[v{j}]trim={s:.3f}:{e:.3f},setpts=PTS-STARTPTS[vt{j}];[a{j}]atrim={s:.3f}:{e:.3f},asetpts=PTS-STARTPTS,"
                 f"afade=t=in:d=0.02,afade=t=out:st={max(0.0, e - s - 0.02):.3f}:d=0.02[at{j}];")
@@ -722,6 +757,17 @@ def save_result(title, url, clips):
         print("  список нарезок не сохранён:", e, flush=True)
 
 
+def progress(label):
+    mid = event_meta().get("mid")
+    if not mid or not str(mid).isdigit():
+        return
+    try:
+        telegram("editMessageText", {"chat_id": os.environ.get("TG_CHAT", ""), "message_id": mid,
+                 "text": f"🎬 {label}\n{sys.argv[1][:350]}", "disable_web_page_preview": "true"})
+    except (ValueError, OSError):
+        pass
+
+
 def main():
     url = sys.argv[1]
     n = max(1, min(10, int(sys.argv[2]) if len(sys.argv) > 2 else 5))
@@ -747,29 +793,58 @@ def main():
     kind = os.environ.get("GAME") or "random"
     say = lambda t: (print(t, flush=True), telegram("sendMessage", {"chat_id": chat, "text": t}))  # noqa: E731
     try:
+        progress("Получаю видео · 2/4")
         if aid := os.environ.get("ASSET_ID"):  # YouTube: видео скачал планшет и выложил в релиз inbox
             audio = asset(aid, OUT / "source.mp4")
-            gh("-X", "DELETE", f"{API}/assets/{aid}")  # забрали — из релиза сразу убираем
+            try:
+                gh("-X", "DELETE", f"{API}/assets/{aid}")
+            except RuntimeError:
+                print("Не удалось удалить исходник из inbox. Проверь релиз.", flush=True)
             info = {"title": os.environ.get("TITLE"), "channel": os.environ.get("CHANNEL"), "webpage_url": url}
         else:
             audio, info = fetch_audio(url)
         title, who = info.get("title") or "видео", info.get("channel") or info.get("uploader") or ""
         total = dur(audio)
         print(f"Режу «{title[:80]}» ({total / 60:.0f} мин): ищу лучшие моменты…")
+        progress("Распознаю речь и выбираю моменты · 3/4")
         loud = loudness(audio)
         meta = event_meta()  # продолжение хита: уже нарезанные отрезки и с какой части продолжать нумерацию
         skip = [(float(s), float(e)) for s, e in (meta.get("skip") or [])][:40]
         part0 = int(meta.get("part0") or 0)
         windows = [(0.0, total)] if total <= 600 else hot_windows(loud, n + len(skip) // 2)  # с запасом: часть занята
-        segs, words = transcribe(audio, windows)
-        moments = pick(segs, loud, n, lmin, lmax, f"{title} — {who}", skip)
+        try:
+            segs, words = transcribe(audio, windows)
+        except Exception as exc:
+            print("Распознавание недоступно:", type(exc).__name__, flush=True)
+            segs, words = [], []
+            say("⚠️ Распознавание недоступно. Нарежу по звуку без субтитров.")
+        moments = pick(segs, loud, n, lmin, lmax, f"{title} — {who}", skip) if segs else []
+        if not moments and total >= 3:
+            # Короткий исходник, музыка или отсутствие речи. Не повторяем интервалы продолжения.
+            size = min(total, max(lmin, min(lmax, total / n)))
+            for i in sorted(range(len(loud) or 1), key=lambda i: -(loud[i] if loud else 0)):
+                a = min(total - size, max(0., i - size / 2))
+                if all(a + size <= x or a >= y for x, y in skip):
+                    moments.append({"start": a, "end": a + size, "title": title[:80]})
+                    skip.append((a, a + size))
+                    if len(moments) >= n:
+                        break
+            moments.sort(key=lambda m: m["start"])
         if not moments:
-            return say("😕 Не нашёл подходящих моментов с речью в этом видео.")
+            raise RuntimeError("Слишком короткое видео или нет новых свободных отрезков.")
+        triple = str(meta.get("versions")) == "3"
+        if triple:
+            best = max(moments, key=lambda m: m.get("rating") or m.get("score") or 0)
+            moments = [dict(best) for _ in range(3)]
         head = telegram("sendMessage", {"chat_id": chat, "text": f"📁 {title[:200]}"}) or {}  # «папка»: клипы — ответами на неё
         reply = {"reply_to_message_id": head["result"]["message_id"]} if head.get("ok") else {}
         done = []
+        rendered = 0
         err, prev = None, ""
+        render_started = time.monotonic()
         for k, m in enumerate(moments, 1):
+            seconds = ((time.monotonic() - render_started) / (k - 1) if k > 1 else 90) * (len(moments) - k + 1)
+            progress(f"Монтаж · 4/4 · клип {k}/{len(moments)} · ориентировочно ещё {max(1, round(seconds / 60))} мин")
             try:
                 if aid:  # всё видео уже здесь — режем прямо из него
                     part, start = audio, 0.0
@@ -796,6 +871,8 @@ def main():
                 style = m.get("style") if m.get("style") in STYLES and random.random() < 0.5 else \
                     random.choices(STYLES, [float(sw.get(s, 1 / len(STYLES))) for s in STYLES])[0]
                 style = random.choice([s for s in STYLES if s != prev]) if style == prev else style
+                if triple:
+                    style = ("clean", "punch", "film")[k - 1]
                 prev = style
                 # темп стиля: тихие паузы между фразами вырезаются (jump-cut); слова — на новой шкале времени
                 spans = keep_spans(words, m["start"], m["end"], loud, PACE[style])
@@ -804,11 +881,12 @@ def main():
                        for a, b, x in words if m["start"] <= a < m["end"]]
                 m2 = {**m, "end": m["start"] + d}
                 beats = cut_beats(spans, ws2, m["start"], teaser, d + teaser)
-                # без геймплея снизу (для Чернобыля он выглядит дёшево): эксперимент «во весь экран» против размытого фона
-                lw = (meta.get("ab") or {}).get("layout") or {}
-                blur = float(lw.get("blur", 1)) / (float(lw.get("blur", 1)) + float(lw.get("full", 1)))
-                lay = ("blur" if random.random() < blur else "full") if layout in ("split", "full") else layout
-                game = None
+                lay = choose_layout(layout, (meta.get("ab") or {}).get("layout") or {})
+                game, credit = None, ""
+                if lay == "split":
+                    game, credit = fetch_gameplay(k, d + teaser, mood_game(m, words) if kind == "auto" else kind)
+                    if not game:
+                        raise RuntimeError("Геймплей недоступен. Проверь файлы релиза gameplay или выбери другой дизайн.")
                 hook_text = re.sub(r"[{}\\]", "", m.get("hook_text", ""))
                 total_k, facts = d + teaser, m.get("facts") or []
                 plates = [(3.0, 6.5, facts[0])] if facts else []  # контекст после крючка; второй — во второй половине
@@ -828,6 +906,7 @@ def main():
                     banner["at"] = banner_at(ws2, m2, teaser, d + teaser)
                 clip = cut_clip(part, m["start"] - start, m["end"] - m["start"], OUT / f"clip_{k:02d}.mp4", subs, game, lay, hook,
                                 banner, style, spans, beats)
+                rendered += 1
                 if part != audio:
                     part.unlink(missing_ok=True)
                 if game:
@@ -836,10 +915,27 @@ def main():
                 if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower():
                     tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
                 head_line = m["title"] + (f" (часть {k + part0})" if len(moments) > 1 or part0 else "")  # серия: смотрят следующую часть
-                cap = f"{head_line}\n\n{tags}"  # без описания: длинный текст для продвижения выдаёт нейросеть (решение владельца)
+                if triple:
+                    head_line = m["title"]
+                cap = f"{head_line}\n\n{tags}" + (f"\n{credit}" if credit else "")  # без описания: длинный текст для продвижения выдаёт нейросеть (решение владельца)
                 name = re.sub(r"\W+", "-", m["title"].lower()).strip("-")[:60] or f"clip-{k}"  # TikTok читает и имя файла
-                res = telegram("sendVideo", {"chat_id": chat, "caption": cap[:1000], "supports_streaming": "true", **reply},
+                review = []
+                if triple:
+                    review.append(f"Версия {'ABC'[k - 1]} · {style}")
+                if m.get("rating"):
+                    review.append(f"Оценка ИИ {m['rating']:g}/10")
+                if m.get("retention3") is not None:
+                    review.append(f"Прогноз ИИ на 3-й секунде ≈ {m['retention3']}%")
+                if m.get("reason"):
+                    review.append(m["reason"])
+                note = (" · ".join(review) + "\n\n" if review else "") + cap
+                if os.environ.get("PC_RENDER"):
+                    (OUT / f"clip_{k:02d}.json").write_text(json.dumps({"caption":cap,"note":note,"style":style,"alternative":triple and k>1,
+                        "layout":lay,"span":[m["start"],m["end"]]},ensure_ascii=False),encoding="utf-8")
+                res = telegram("sendVideo", {"chat_id": chat, "caption": note[:1000], "supports_streaming": "true", **reply},
                                {"video": f"{clip};filename={name}.mp4"}) or {}
+                if not res.get("ok") and not os.environ.get("QUIET"):
+                    raise RuntimeError("Telegram не принял клип: " + str(res.get("description") or "нет ответа")[:200])
                 if res.get("ok"):
                     job = re.sub(r"\W", "", os.environ.get("JOB_ID", "")) or str(int(time.time()))
                     # span — продолжение хита не возьмёт тот же отрезок; hook/layout/rating — бот сравнит варианты по просмотрам
@@ -848,7 +944,7 @@ def main():
                                  "open": opening(words, m, hook, hook_text),  # что зритель видит и слышит первым — бот учится
                                  **({"rating": m["rating"]} if m.get("rating") else {}),
                                  **({"banner": spec.get("name", "")} if banner else {}),
-                                 **keep_for_posting(clip, f"{job}_{k:02d}.mp4")})
+                                 **({"alternative": True} if triple and k > 1 else keep_for_posting(clip, f"{job}_{k:02d}.mp4"))})
                 print(f"клип {k}: {m['end'] - m['start']:.0f} с (паузы −{m['end'] - m['start'] - d:.1f} с, склеек {len(beats)}), "
                       f"начало {variant}, {lay}, монтаж {style}, оценка {m.get('rating')}, "
                       f"плашки {len(plates)}, тизер {hook} (Gemini: {m.get('hook')} от {m['start']:.1f}), "
@@ -856,11 +952,18 @@ def main():
             except Exception as e:  # noqa: BLE001 — один сломанный клип не должен терять остальные и список нарезки
                 err = e
                 print(f"клип {k} не вышел: {type(e).__name__}: {e}", flush=True)
-        if err and not done:
-            raise err
+        if os.environ.get("QUIET") and rendered:
+            print(f"Проверка: собрано {rendered} клипов.")
+            return
+        if not done:
+            raise err or RuntimeError("Нет доставленных клипов")
+        if len(done) < len(moments):
+            say(f"⚠️ Доставлено {len(done)} из {len(moments)}. Проверь журнал нарезки.")
         save_result(title, url, done)
+        progress(f"Доставлено {len(done)}/{len(moments)}" + (f" · /views {os.environ.get('JOB_ID', '')} 100 200 300 — внеси просмотры A/B/C" if triple else ""))
         print(f"Готово: {len(done)} клипов из «{title[:60]}».")
     except Exception as e:  # noqa: BLE001 — сообщить в Telegram, что пошло не так
+        progress("Ошибка нарезки · подробности в чате")
         say(f"⚠️ Нарезка не удалась: {type(e).__name__}: {str(e)[:300]}")
         raise
 
