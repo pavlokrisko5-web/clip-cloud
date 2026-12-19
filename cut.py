@@ -330,7 +330,7 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
     """Gemini выбирает законченные истории с цепляющим началом; без ключа или при сбое — громкость + плотность речи.
     skip — отрезки (начало, конец), уже нарезанные из этого видео (продолжение хита): их не берём."""
     free = lambda a, b: all(b <= s or a >= e for s, e in skip)  # noqa: E731
-    if os.environ.get("GEMINI_KEY"):
+    if gemini_available() and not any(_EXPERIMENT.search(s[2]) or _FOUND.search(s[2]) for s in segs):
         try:
             lines = "\n".join(f"[{s[0]:.1f}-{s[1]:.1f}] {s[2]}" for s in segs)[:150_000]
             meta = event_meta()
@@ -425,6 +425,15 @@ def pick(segs, loud, n, lmin, lmax, title, skip=()) -> list[dict]:
                 theme = rubric(line)
                 score = max(loud[int(a):int(b) + 1] or [mean])-mean + 3*len(line.split())/(b-a)
                 score += {THEN_NOW: 11, RISK: 8, FINDS: 7, BELOW: 3}.get(theme,0)
+                signals=local_story(line)
+                score+=signals["potential"]-4
+                if signals["experiment"] and not signals["outcome"]:
+                    score-=4
+                if _FILLER.search(line):
+                    score-=5
+                # Для зацикливания предпочитаем близкий уровень звука на границах.
+                if 0<=int(a)<int(b)<len(loud):
+                    score+=max(0,1-abs(loud[int(a)]-loud[int(b)])/8)
                 if line.endswith((".", "!", "?", "…")):
                     score += 2
                 cands.append({"start": max(0., a - 0.15), "end": b + 0.3, "score": score, "title": segs[i][2][:60]})
@@ -1022,7 +1031,7 @@ def cut_clip(part, a, d, out, subs=None, game=None, layout="split", hook=None, b
     limiter = "alimiter=limit=0.794:level=false:latency=true,"
     vf += (f"[v];{sound}volume={gain:.2f}dB,{limiter}aresample=48000,"
            f"afade=t=in:d=0.03,afade=t=out:st={max(0.0, total - 0.06):.3f}:d=0.06[a]")
-    for rate in ("5M", "3M", "1.6M"):  # потолок 5 Мбит/с: минутный клип ≈ 38 МБ — сразу в лимит
+    for rate in (("3950k","3M","1.6M") if total>=76 else ("5M", "3M", "1.6M")):  # потолок 5 Мбит/с: минутный клип ≈ 38 МБ — сразу в лимит
         q = ["-crf", "21", "-maxrate", rate, "-bufsize", rate]
         args = ("-ss", f"{max(0.0, a):.3f}", "-t", f"{d:.3f}", "-i", part, *(["-i", game] if game else []),
            *(banner_input(banner["file"]) if banner else []),
@@ -1072,6 +1081,13 @@ def keep_for_posting(clip, name) -> dict:
         return {}
 
 
+def series_manifest():
+    job=re.sub(r"\W","",os.environ.get("JOB_ID",""))
+    endpoint=f"https://api.github.com/repos/{os.environ.get('REPO','')}/contents/results/{job}.json"
+    previous=json.loads(gh(endpoint))
+    return previous["sha"],json.loads(base64.b64decode(previous["content"]))
+
+
 def save_result(title, url, clips, **extra):
     """«Мои нарезки» в боте: results/<JOB_ID>.json в репозитории — название и file_id клипов (переслать мгновенно)."""
     job = re.sub(r"\W", "", os.environ.get("JOB_ID", ""))
@@ -1079,18 +1095,31 @@ def save_result(title, url, clips, **extra):
         return
     body = {"message": f"нарезка {job}", "content": base64.b64encode(json.dumps(
         {**extra,"title": title, "url": url, "at": int(time.time()), "clips": clips}, ensure_ascii=False).encode()).decode()}
+    endpoint = f"https://api.github.com/repos/{os.environ.get('REPO', '')}/contents/results/{job}.json"
+    path=OUT/"manifest-body.json"
+    def put():
+        # Список длинной серии может не поместиться в аргумент командной строки.
+        path.write_text(json.dumps(body),encoding="utf-8")
+        gh("-X","PUT","-d","@"+str(path),endpoint)
     try:
-        endpoint = f"https://api.github.com/repos/{os.environ.get('REPO', '')}/contents/results/{job}.json"
         try:
-            gh("-X", "PUT", "-d", json.dumps(body), endpoint)
+            put()
         except RuntimeError:
-            previous = json.loads(gh(endpoint))
-            manifest = json.loads(base64.b64decode(previous["content"]))
-            if manifest.get("safe_retry") and not manifest.get("clips"):
-                body["sha"] = previous["sha"]
-                gh("-X", "PUT", "-d", json.dumps(body), endpoint)
-    except (RuntimeError, ValueError, KeyError) as e:
-        print("  список нарезок не сохранён:", e, flush=True)
+            sha,old=series_manifest()
+            prefix=old.get("clips") or []
+            if ((old.get("safe_retry") and not prefix) or
+                (extra.get("series") and old.get("incomplete") and old.get("url")==url
+                 and len(clips)>=len(prefix) and prefix==clips[:len(prefix)])):
+                body["sha"]=sha
+                put()
+            elif clips!=prefix:
+                raise RuntimeError("Другой результат под этим номером")
+        return True
+    except (RuntimeError, ValueError, KeyError, OSError) as e:
+        print("  список нарезок не сохранён:",type(e).__name__,flush=True)
+        return False
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def progress(label):
@@ -1278,9 +1307,195 @@ def recovery_moments(request, total, skip):
     return moments
 
 
+# Полная серия. Время источника хранится отдельно от времени чистой дорожки.
+_AD_CHAPTER = re.compile(r"^(?:реклама|рекламная (?:вставка|интеграция)|интеграция|спонсор(?: выпуска)?|заставка|интро|аутро|sponsor(?:ed segment)?|advertisement|ad break|intro|outro|end credits)(?:$|\s*[-—:|])",re.I)
+_AD_OPEN = re.compile(r"(?:на правах рекламы|(?:а теперь |а сейчас )?(?:немного рекламы|рекламная пауза)|(?:спонсор|партн[её]р) (?:этого |нашего |сегодняшнего )?(?:выпуска|видео|ролика)|this (?:video|episode) is sponsored by|рекламная интеграция)",re.I)
+_AD_CLOSE = re.compile(r"(?:возвращаемся (?:к|в)|а (?:теперь |мы )?продолжаем|продолжим (?:наше|нашу)|конец рекламы|back to (?:the |our )?(?:video|story))",re.I)
+_CTA = re.compile(r"(?:по (?:моему |нашему )?промокоду|переходите по ссылке|скидк\w* по ссылке|use (?:my |our )?(?:promo )?code)",re.I)
+_EXPERIMENT = re.compile(r"\b(?:проверим|проверя|включ|запуст|заве[лд]|оживи|измер|замер|откро|вскры|испыт|заработа|показал|дозиметр|напряжен|переключ)",re.I)
+_RESULT = re.compile(r"\b(?:получилось|сработал|заработал|запустил|открыл|загорел|показывает|в итоге|оказал|нашли|не выходит|не удалось|не работает|зав[её]л|вот (?:результат|он))",re.I)
+_FILLER = re.compile(r"^(?:(?:ну |итак |ребят[а]? |друзья )*(?:всем привет|привет всем|вы на канале|добро пожаловать на канал|подписывайтесь на канал|сегодня в этом видео))",re.I)
+
+
+def series_exclusions(segs, chapters, total):
+    """Границы по размеченным главам или паре признаков. Одиночное упоминание бренда сохраняем."""
+    cuts = []
+    for ch in chapters or []:
+        try:
+            a,b = float(ch["start_time"]),float(ch["end_time"])
+            title = str(ch["title"]).strip()
+        except (TypeError,KeyError,ValueError):
+            continue
+        if _AD_CHAPTER.match(title) and 0<=a<b<=total+1 and b-a<total*.85:
+            if re.match(r"заставка|интро|аутро|intro|outro|end credits",title,re.I) and b-a>90:
+                continue
+            cuts.append((a,min(total,b)))
+    for i,(a,b,line) in enumerate(segs):
+        if not _AD_OPEN.search(line):
+            continue
+        for x,y,t in segs[i+1:i+90]:
+            if x-a>190:
+                break
+            if _AD_CLOSE.search(t):
+                cuts.append((a,x))
+                break
+            if _CTA.search(t) and re.search(r"[.!?]\s*$",t):
+                # Если есть явный возврат, он точнее последней рекламной реплики.
+                stop = next((u for u,v,z in segs[i+1:i+90] if y<=u<=y+15 and _AD_CLOSE.search(z)),y)
+                cuts.append((a,stop))
+                break
+    merged=[]
+    for a,b in sorted(cuts):
+        if b<=a:
+            continue
+        if merged and a<=merged[-1][1]+.03:
+            merged[-1]=(merged[-1][0],max(b,merged[-1][1]))
+        else:
+            merged.append((a,b))
+    if sum(b-a for a,b in merged)>=total-.01:
+        raise ValueError("Всё видео отмечено как реклама, требуется проверка глав")
+    return merged
+
+
+def series_plan(total, segs, words, chapters=(), loud=(), title="Видео"):
+    """Разбиение без потери хвоста. Выбор границы ограничен допустимой длиной всех оставшихся частей."""
+    skips=series_exclusions(segs,chapters,total)
+    timeline=[]
+    length=cursor=0.
+    for a,b in [*skips,(total,total)]:
+        if a>cursor:
+            timeline.append((length,cursor,a))
+            length+=a-cursor
+        cursor=b
+    if length<=0:
+        raise ValueError("Нет материала для серии")
+    # 91–119 с невозможно поделить на части 60–90 без потерь. Делим поровну.
+    n=max(1,math.ceil(length/90),round(length/75))
+    if length>=120:
+        n=min(n,int(length//60))
+    elif length<=90:
+        n=1
+    else:
+        n=2
+    candidates=[]
+    for offset,a,b in timeline:
+        for s,e,line in segs:
+            if a<e<=b:
+                quality=5 if re.search(r"[.!?…]$",line.strip()) else 2
+                if _RESULT.search(line):
+                    quality+=2
+                elif _EXPERIMENT.search(line) or line.strip().endswith("?"):
+                    quality-=4
+                candidates.append((offset+e-a,e,quality))
+        candidates.extend((offset+e-a,e,3 if re.search(r"[.!?…]$",line.strip()) else 0)
+                          for s,e,line in words if a<e<=b)
+    start=0.
+    out=[]
+    for part in range(1,n+1):
+        left=n-part
+        end=length
+        if left:
+            goal=start+(length-start)/(left+1)
+            lo=max(start+60,length-left*90)
+            hi=min(start+90,length-left*60)
+            if lo>hi:
+                lo=hi=goal
+            def merit(row):
+                t,src,quality=row
+                volume=loud[int(src)] if 0<=int(src)<len(loud) else -30
+                return quality - abs(t-goal)*.28 + min(2,max(0,(-30-volume)/12))
+            choices=[row for row in candidates if lo<=row[0]<=hi]
+            end=max(choices,key=merit)[0] if choices else goal
+        keep=[(a+max(0,start-off),min(b,a+end-off)) for off,a,b in timeline
+              if off<end-1e-7 and off+b-a>start+1e-7]
+        a,b=keep[0][0],keep[-1][1]
+        out.append({"start":a,"end":b,"part":part,"parts":n,"title":human(title)[:72] or "Видео",
+                    "series":True,"spans":[(x-a,y-a) for x,y in keep]})
+        start=end
+    return out
+
+
+def part_words(words,m):
+    return [(max(a,m["start"]+x),min(b,m["start"]+y),w) for x,y in m["spans"]
+            for a,b,w in words if m["start"]+x<=(a+b)*.5<m["start"]+y]
+
+
+def local_story(text, loud=()):
+    experiment=bool(_EXPERIMENT.search(text))
+    outcome=bool(_RESULT.search(text))
+    reaction=bool(re.search(r"ого\b|ничего себе|не может быть|вот это да|[!?]{2}",text,re.I))
+    if len(loud)>2 and max(loud)>-18 and max(loud)-sum(loud)/len(loud)>9:
+        reaction=True
+    return dict(experiment=experiment,outcome=outcome,reaction=reaction,
+                potential=min(10,4+2*experiment+2*outcome+reaction+bool(rubric(text))))
+
+
+def inspect_picture(path,seconds):
+    """Локальная техническая проверка. Даже тёмные эпизоды серии остаются в очереди."""
+    try:
+        import numpy as np
+        raw=_output(["ffmpeg","-v","error","-threads","2","-i",str(path),"-an","-vf",
+                     "fps=1/3,scale=112:64:flags=area,format=gray","-frames:v","32","-f","rawvideo","-"],
+                    stderr=subprocess.DEVNULL,timeout=25)
+        frames=np.frombuffer(raw,dtype=np.uint8).reshape(-1,64,112).astype(np.float32)
+        if len(frames)<2:
+            return []
+        y=frames[:,4:49,8:-8]
+        issues=[]
+        if (y.mean(axis=(1,2))<23).mean()>.6:
+            issues.append("темно")
+        if np.mean(abs(np.diff(y,axis=0)))<1.1:
+            issues.append("статичный кадр")
+        if np.mean(abs(np.diff(y,axis=2)))<2 and y.mean()>23:
+            issues.append("мало деталей")
+        return issues
+    except (OSError,ValueError,ImportError,subprocess.SubprocessError):
+        return ["кадр не проверен"]
+
+
+def loop_end(path, offset, a, b, words, loud):
+    """Для отдельных моментов подбираем выход в тишине после последнего слова."""
+    last=max((y for x,y,w in words if a<=x<b),default=b)
+    floor=max(a+5,b-1.8,last+.14)
+    if floor>=b-.25:
+        return b
+    try:
+        import numpy as np
+        def sample(t,duration):
+            raw=_output(["ffmpeg","-v","error","-threads","1","-ss",str(max(0,t-offset)),
+                         "-t",str(duration),"-i",str(path),"-an","-vf","fps=8,scale=32:18,format=gray",
+                         "-f","rawvideo","-"],stderr=subprocess.DEVNULL,timeout=6)
+            return np.frombuffer(raw,np.uint8).reshape(-1,18,32).astype(float)
+        first=sample(a,.24)[0]
+        tail=sample(floor,b-floor)
+        difference=np.mean(abs(tail-first),axis=(1,2))
+        options=[(float(delta),floor+(i+1)/8) for i,delta in enumerate(difference)
+                 if all(v<-34 for v in loud[int(floor+(i+1)/8):math.ceil(b)])]
+        if options:
+            cost,t=min(options)
+            if cost<difference[-1]*.72 and cost<28:
+                return min(t,b)
+    except (ImportError,ValueError,IndexError,OSError,subprocess.SubprocessError):
+        pass
+    return b
+
+
+def highlight_hook(words,m):
+    """Реплика из середины фрагмента с ценным действием или реакцией."""
+    for a,b,w in words:
+        if m["start"]+3.2<a<m["end"]-2.5 and (_EXPERIMENT.search(w) or _RESULT.search(w) or "!" in w):
+            chosen=hook_span(words,{**m,"hook":(a,a+1.6)})
+            if chosen:
+                return chosen
+    return hook_span(words,m)
+
+
 def main():
     global _gemini_left
-    _gemini_left = 4
+    meta = event_meta()
+    series = bool(meta.get("series"))
+    run_started=time.monotonic()
+    _gemini_left = 0 if series else 2
     url = sys.argv[1]
     n = max(1, min(10, int(sys.argv[2]) if len(sys.argv) > 2 else 5))
     lmin, lmax = LENGTHS.get(sys.argv[3] if len(sys.argv) > 3 else "mid", LENGTHS["mid"])
@@ -1292,7 +1507,7 @@ def main():
     say = lambda t: (print(t, flush=True), telegram("sendMessage", {"chat_id": chat, "text": t}))  # noqa: E731
     attempted_delivery = False
     try:
-        spec = json.loads(os.environ.get("BANNER") or "null") or {}
+        spec = {} if series else json.loads(os.environ.get("BANNER") or "null") or {}
         bfile = banner_src(spec) if spec else None  # до QUIET: свой баннер качается по ключу бота
         when = spec.get("when") if spec.get("when") in ("all", "mid", "pause") else "all"
         area = float(spec.get("area") or BANNER_AREA)  # правила биржи из бота; не сказано — как у Botara
@@ -1324,9 +1539,11 @@ def main():
         meta = event_meta()  # продолжение хита: уже нарезанные отрезки и с какой части продолжать нумерацию
         skip = [(float(s), float(e)) for s, e in (meta.get("skip") or [])][:40]
         part0 = int(meta.get("part0") or 0)
-        windows = [(0.0, total)] if total <= 600 else hot_windows(loud, n + len(skip) // 2)  # с запасом: часть занята
+        windows = [(0.0, total)] if series or total <= 600 else hot_windows(loud, n + len(skip) // 2)  # с запасом: часть занята
         recovery = recovery_moments(meta["recover"],total,skip) if "recover" in meta else []
-        if recovery:
+        if series:
+            windows=[(a,min(total,a+600)) for a in range(0,math.ceil(total),600)]
+        elif recovery:
             windows = [(m["start"],m["end"]) for m in recovery]
         try:
             segs, words = transcribe(audio, windows)
@@ -1334,7 +1551,10 @@ def main():
             print("Распознавание недоступно:", type(exc).__name__, flush=True)
             segs, words = [], []
             say("⚠️ Распознавание недоступно. Нарежу по звуку без субтитров.")
-        if recovery:
+        if series:
+            moments=series_plan(total,segs,words,meta.get("chapters") or info.get("chapters") or [],loud,title)
+            progress(f"Полная серия · {len(moments)} частей · монтаж")
+        elif recovery:
             moments = recovery
             for m in moments:
                 line = next((x[2] for x in segs if m["start"] <= x[0] < m["end"] and x[2].strip()), title)
@@ -1354,8 +1574,8 @@ def main():
             moments.sort(key=lambda m: m["start"])
         if not moments:
             raise RuntimeError("Слишком короткое видео или нет новых свободных отрезков.")
-        triple = not recovery and str(meta.get("versions")) == "3"
-        if meta.get("story") and not triple and not recovery:
+        triple = not series and not recovery and str(meta.get("versions")) == "3"
+        if not series and meta.get("story") and not triple and not recovery:
             chapters = story_parts(segs,moments,total,n,lmax,skip)
             if chapters:
                 moments=chapters
@@ -1367,10 +1587,26 @@ def main():
         head = telegram("sendMessage", {"chat_id": chat, "text": f"📁 {title[:200]}"}) or {}  # «папка»: клипы — ответами на неё
         reply = {"reply_to_message_id": head["result"]["message_id"]} if head.get("ok") else {}
         done = []
+        if series and meta.get("resume"):
+            _,saved=series_manifest()
+            previous=saved.get("clips",[])
+            if (not saved.get("incomplete") or not saved.get("resume_ok") or saved.get("url")!=url
+                    or len(previous)!=int(meta["resume"]) or len(moments)!=saved.get("parts")
+                    or any(abs(row["span"][i]-m[key])>.12 for row,m in zip(previous,moments)
+                           for i,key in enumerate(("start","end")))):
+                raise RuntimeError("Продолжение не совпало с исходным монтажом")
+            done.extend(previous)
+        delivery_started=False
         rendered = 0
         err, prev = None, ""
         render_started = time.monotonic()
         for k, m in enumerate(moments, 1):
+            if series and k<=len(done):
+                continue
+            delivery_started=False
+            if series and done and time.monotonic()-run_started>4*3600:
+                err=TimeoutError("Продолжение после лимита времени")
+                break
             seconds = ((time.monotonic() - render_started) / (k - 1) if k > 1 else 90) * (len(moments) - k + 1)
             progress(f"Монтаж · 4/4 · клип {k}/{len(moments)} · ориентировочно ещё {max(1, round(seconds / 60))} мин")
             try:
@@ -1380,11 +1616,18 @@ def main():
                     part = fetch_part(info, m["start"] - 6, m["end"] + 6, k)
                     start = part_start(part, audio, max(0.0, m["start"] - 6))
                 m["start"],m["end"] = max(0.,m["start"]),min(total,m["end"])
-                scene = " ".join(w for a,b,w in words if m["start"]<=a<m["end"])
+                local_words=part_words(words,m) if series else [w for w in words if m["start"]<=w[0]<m["end"]]
+                scene = " ".join(w for a,b,w in local_words)
+                signals = local_story(scene,loud[int(m["start"]):int(m["end"])])
+                if not series and not recovery and not m.get("story") and _FILLER.search(scene):
+                    boundary=next((b for a,b,line in segs if m["start"]-.5<=a<=m["start"]+1 and
+                                   b<m["start"]+5 and m["end"]-b>=lmin and _FILLER.search(line)),None)
+                    if boundary:
+                        m["start"]=boundary
                 theme = rubric(scene)
                 ambient = bool(_AMBIENT.search(scene)) or theme == THEN_NOW
                 first = next((w[0] for w in words if m["start"] - 0.2 <= w[0] <= m["start"] + 1.5), None)
-                if first is not None and not ambient and not recovery and not m.get("story"):  # первый кадр — сразу первое слово, без вдоха и паузы
+                if not series and first is not None and not ambient and not recovery and not m.get("story"):  # первый кадр — сразу первое слово, без вдоха и паузы
                     m["start"] = max(0.0, first - 0.05)
                 d = m["end"] - m["start"]
                 # эксперимент: бот сравнит просмотры и удержание по вариантам начала. Жребий, а не k % 3: иначе начало,
@@ -1393,16 +1636,24 @@ def main():
                 hw = (meta.get("ab") or {}).get("hook") or {}
                 variant = random.choices(HOOKS, [float(hw.get(h, 1 / len(HOOKS))) for h in HOOKS])[0] if hw else random.choice(HOOKS)
                 hook = None
-                if ambient or m.get("story") or recovery:
+                if series or ambient or m.get("story") or recovery:
                     variant = "cold"
                 elif theme == FINDS:
                     hook = teaser(words,m["start"],m["end"])
                     variant = "teaser" if hook else "cold"
+                elif signals["experiment"] or signals["reaction"]:
+                    hook=highlight_hook(words,m)
+                    variant="teaser" if hook else "cold"
+                elif variant=="cold" and m.get("hook") and random.random()<.6:
+                    hook=hook_span(words,m)
+                    variant="teaser" if hook else "cold"
                 elif variant == "frame":
                     hook = frame_hook(part, m, start, words)
                 if not hook and variant in ("teaser","frame"):
                     hook, variant = hook_span(words, m), "teaser"
                 variant = variant if hook or variant == "cold" else "cold"  # тизер не нашёлся — по факту начало «сразу»
+                if not (series or ambient or recovery or hook or m.get("story")):
+                    m["end"]=loop_end(part,start,m["start"],m["end"],local_words,loud)
                 intro_len = hook[1] - hook[0] if hook else 0.0
                 # монтаж: половина — стиль от нейросети-монтажёра под настроение момента, половина — жребий с весами
                 # самообучения (чтобы было с чем сравнивать); два одинаковых стиля подряд не ставим
@@ -1412,20 +1663,24 @@ def main():
                 style = random.choice([s for s in STYLES if s != prev]) if style == prev else style
                 if theme or ambient:
                     style = "film" if ambient else "doc"
+                if series:
+                    style = "film" if ambient else "clean" if signals["reaction"] else "doc"
+                elif signals["reaction"] and not ambient:
+                    style = "punch"
                 if triple:
                     style = ("clean", "punch", "film")[k - 1]
                 prev = style
                 # темп стиля: тихие паузы между фразами вырезаются (jump-cut); слова — на новой шкале времени
-                spans = keep_spans(words, m["start"], m["end"], loud, PACE[style])
+                spans = m.get("spans") or keep_spans(words, m["start"], m["end"], loud, PACE[style])
                 d = sum(b - a for a, b in spans)
                 ws2 = [(m["start"] + remap(a - m["start"], spans), m["start"] + remap(b - m["start"], spans), x)
-                       for a, b, x in words if m["start"] <= a < m["end"]]
+                       for a, b, x in local_words if m["start"] <= a < m["end"]]
                 m2 = {**m, "end": m["start"] + d}
                 beats = cut_beats(spans, ws2, m["start"], intro_len, d + intro_len)
                 lay = choose_layout(layout, (meta.get("ab") or {}).get("layout") or {})
                 automatic = layout == "split"
                 if automatic and not triple:
-                    if theme or ambient or _VISUAL.search(scene) or m.get("mood") in ("chase","surprise"):
+                    if theme or ambient or signals["experiment"] or signals["reaction"] or _VISUAL.search(scene) or m.get("mood") in ("chase","surprise"):
                         lay = "full"
                     elif not m.get("story") and auto_gameplay(scene,m["end"]-m["start"]):
                         lay = "split"
@@ -1466,8 +1721,10 @@ def main():
                 clip = cut_clip(part, m["start"] - start, m["end"] - m["start"], OUT / f"clip_{k:02d}.mp4", subs, game, lay, hook,
                                 banner, style, spans, beats)
                 corrections=[]
+                issues=[]
                 try:
-                    fixes=review_cut(clip,cs,total_k,lay,bool(banner))
+                    issues=inspect_picture(clip,total_k)
+                    fixes=review_cut(clip,cs,total_k,lay,bool(banner)) if issues and not series else {}
                     if ambient:
                         fixes = {key:value for key,value in fixes.items() if key not in ("slow","pauses","abrupt")}
                     lay, corrections=correct_cut(clip,fixes,part,start,m,words,spans,style,beats,hook,banner,game,lay,subs,cs,look,
@@ -1475,6 +1732,11 @@ def main():
                 except Exception as exc:
                     print("Оставил первую сборку:",type(exc).__name__,flush=True)
                 details = {"duration":round(dur(clip),2),"story":bool(m.get("story")),"corrections":corrections}
+                details.update(signals,quality=issues)
+                if series:
+                    if abs(details["duration"]-d)>.55:
+                        raise ValueError("Неполный видеоряд серии")
+                    details.update(series=True,episode=k,episodes=len(moments))
                 if theme:
                     details["rubric"] = theme
                 if actual_game and lay=="split":
@@ -1491,6 +1753,8 @@ def main():
                     tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
                 part_number = m.get("part", k + part0)
                 head_line = m["title"] + (f" (часть {part_number})" if len(moments) > 1 or part0 or recovery else "")
+                if series:
+                    head_line = f"{m['title']} · часть {k} из {len(moments)}"
                 if triple:
                     head_line = m["title"]
                 cap = f"{head_line}\n\n{tags}" + (f"\n{credit}" if credit else "")  # без описания: длинный текст для продвижения выдаёт нейросеть (решение владельца)
@@ -1508,7 +1772,7 @@ def main():
                 if os.environ.get("PC_RENDER"):
                     (OUT / f"clip_{k:02d}.json").write_text(json.dumps({**details,"caption":cap,"note":note,"style":style,"alternative":triple and k>1,
                         "layout":lay,"span":[m["start"],m["end"]]},ensure_ascii=False),encoding="utf-8")
-                attempted_delivery = True
+                attempted_delivery = delivery_started = True
                 res = telegram("sendVideo", {"chat_id": chat, "caption": note[:1000], "supports_streaming": "true", **reply},
                                {"video": f"{clip};filename={name}.mp4"}) or {}
                 if not res.get("ok") and not os.environ.get("QUIET"):
@@ -1526,17 +1790,29 @@ def main():
                       f"начало {variant}, {lay}, монтаж {style}, оценка {m.get('rating')}, "
                       f"плашки {len(plates)}, тизер {hook} (Gemini: {m.get('hook')} от {m['start']:.1f}), "
                       f"{clip.stat().st_size / 2**20:.1f} МБ", "отправлен" if res.get("ok") else f"не отправлен: {res}\n{cap}", flush=True)
+                if series and res.get("ok"):
+                    clip.unlink(missing_ok=True)
             except Exception as e:  # noqa: BLE001 — один сломанный клип не должен терять остальные и список нарезки
                 err = e
                 print(f"клип {k} не вышел: {type(e).__name__}: {e}", flush=True)
+                if series:
+                    break
         if os.environ.get("QUIET") and rendered:
+            if series and rendered!=len(moments):
+                raise err or RuntimeError("Серия не завершена")
             print(f"Проверка: собрано {rendered} клипов.")
             return
         if not done:
             raise err or RuntimeError("Нет доставленных клипов")
         if len(done) < len(moments):
-            say(f"⚠️ Доставлено {len(done)} из {len(moments)}. Проверь журнал нарезки.")
-        save_result(title, url, done)
+            print(f"Доставлено {len(done)} из {len(moments)}.",flush=True)
+        stored=save_result(title,url,done,**({"series":True,"parts":len(moments),"incomplete":len(done)!=len(moments),
+                           "resume_ok":len(done)<len(moments) and not delivery_started} if series else {}))
+        if series and stored is False:
+            say("Серия отправлена в Telegram, но облако не подтвердило сохранение очереди. Проверь /jobs.")
+            return
+        if len(done)<len(moments):
+            say(f"⚠️ Доставлено {len(done)} из {len(moments)}. Проверь /jobs.")
         progress(f"Доставлено {len(done)}/{len(moments)}" + (f" · /views {os.environ.get('JOB_ID', '')} 100 200 300 — внеси просмотры A/B/C" if triple else ""))
         print(f"Готово: {len(done)} клипов из «{title[:60]}».")
     except Exception as e:  # noqa: BLE001 — сообщить в Telegram, что пошло не так
