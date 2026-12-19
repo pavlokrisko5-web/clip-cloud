@@ -1430,7 +1430,79 @@ def local_story(text, loud=()):
                 potential=min(10,4+2*experiment+2*outcome+reaction+bool(rubric(text))))
 
 
-def inspect_picture(path,seconds):
+def music_hint(samples,rate=8000):
+    """Ищем устойчивый тональный фон. Сигнал для прослушивания, без определения правообладателя."""
+    import numpy as np
+    size=rate//4
+    if len(samples)<size*8:
+        return None
+    pieces=np.asarray(samples[:len(samples)//size*size]).reshape(-1,size)
+    spectrum=np.abs(np.fft.rfft(pieces*np.hanning(size),axis=1))[:,15:700]**2
+    peaks=np.argmax(spectrum,axis=1)
+    tonal=(np.max(spectrum,axis=1)/(spectrum.sum(axis=1)+1e-9)>.08)&(spectrum.sum(axis=1)>5)
+    return bool(tonal.mean()>.38 and (tonal[1:] & tonal[:-1] & (abs(np.diff(peaks))<3)).mean()>.15)
+
+
+def sample_banner(clip,banner,start,end):
+    import numpy as np
+    if end-start<.55 or banner_input(banner["file"])[0]!="-loop":
+        return "manual"
+    def frame(path,t,vf):
+        raw=_output(["ffmpeg","-v","error","-threads","1","-ss",f"{t:.3f}","-i",str(path),"-vf",
+                     vf+"scale=96:36:flags=area,format=rgba","-frames:v","1","-f","rawvideo","-"],
+                    timeout=8,stderr=subprocess.DEVNULL)
+        return np.frombuffer(raw,np.uint8).reshape(36,96,4).astype(float)
+    ref=frame(banner["file"],0,"")
+    mask=ref[:,:,3]>220
+    if mask.mean()<.04:
+        return "manual" if ref[:,:,3].max()>100 else "missing"
+    w,h=banner["w"],banner["h"]
+    x,y=banner_x(banner["when"],w),banner_y(banner["when"],h)
+    pad=min(.36,(end-start)/4)
+    for t in (start+pad,(start+end)/2,end-pad):
+        seq=frame(clip,t,f"crop={w}:{h}:{x}:{y},")
+        if np.abs(seq[mask,:3]-ref[mask,:3]).mean()>42:
+            return "missing"
+    return "ok"
+
+
+def screen_clip(clip,scene,seconds,banner,spec,scan):
+    flags=[]
+    for label,pattern in (
+        ("брань",r"\b(?:бля[дт]|пизд|ху[йе]|еба|ёба|сука\b|fuck|shit\b)"),
+        ("насилие или травма",r"\b(?:кровищ|окровав|расчлен|труп|уби[йл]|избиени|застрели|кровотечен)"),
+        ("опасное действие",r"\b(?:на крыше поезда|как обойти охран|прыгаем с|без страховки|поджигаем|как проникнуть|лезем на кран)"),
+        ("возможна сторонняя реклама",r"\b(?:казино|ставки на спорт|букмекер|промокод|спонсор выпуска|рекламная интеграция)"),
+        ("чувствительная тема",r"\b(?:порно|эротик|предвыборн|агитаци|наркотик)")):
+        if re.search(pattern,scene,re.I):
+            flags.append(label)
+    scan.update(flags=flags,speech=bool(scene.strip()),requested=bool(spec))
+    if not spec:
+        return
+    scan.update(tag=spec.get("tag",""),profile=spec.get("profile",""))
+    try:
+        signals=[music_hint(pcm(clip,max(0.,min(seconds-4,t)),4,8000)) for t in (1,seconds/2,seconds-5)]
+        scan["music"]=True if True in signals else False if False in signals else None
+    except (ValueError,subprocess.SubprocessError,OSError):
+        scan["music"]=None
+    if not banner:
+        return
+    w,h,when=banner["w"],banner["h"],banner["when"]
+    x,y=banner_x(when,w),banner_y(when,h)
+    start=0 if when=="all" else banner["at"] if when=="pause" else max(0,banner["at"]-banner["secs"]/2)
+    end=seconds if when=="all" else min(seconds,start+banner["secs"])
+    b=scan["banner"]=dict(when=when,area=round(w*h/(W*H),6),seconds=round(end-start,3),
+            required_area=spec.get("area") or BANNER_AREA,
+            required_seconds=0 if when=="all" else banner["secs"],
+            inside=x>=0 and y>=0 and x+w<=W and y+h<=H,
+            edge=(x+w>SAFE_R and y+h>H*.35) or y<BANNER_TOP or y+h>H*.82)
+    try:
+        b["samples"]=sample_banner(clip,banner,start,end)
+    except (ValueError,KeyError,IndexError,OSError,subprocess.SubprocessError):
+        b["samples"]="manual"
+
+
+def inspect_picture(path,seconds,scan=None):
     """Локальная техническая проверка. Даже тёмные эпизоды серии остаются в очереди."""
     try:
         import numpy as np
@@ -1441,6 +1513,11 @@ def inspect_picture(path,seconds):
         if len(frames)<2:
             return []
         y=frames[:,4:49,8:-8]
+        if scan is not None and len(y)>=3:
+            subset=y[np.linspace(0,len(y)-1,4).astype(int),5:45,:]
+            small=subset.reshape(4,8,5,8,12).mean(axis=(2,4))
+            if small.std(axis=(1,2)).mean()>10:
+                scan["visual"]=np.packbits(np.diff(small,axis=2)>0).tobytes().hex()
         issues=[]
         if (y.mean(axis=(1,2))<23).mean()>.6:
             issues.append("темно")
@@ -1507,7 +1584,11 @@ def main():
     say = lambda t: (print(t, flush=True), telegram("sendMessage", {"chat_id": chat, "text": t}))  # noqa: E731
     attempted_delivery = False
     try:
-        spec = {} if series else json.loads(os.environ.get("BANNER") or "null") or {}
+        spec = json.loads(os.environ.get("BANNER") or "null") or {}
+        if series and not spec.get("series_ads"):
+            spec={}
+        if series and spec.get("when")=="pause":
+            raise ValueError("В полной серии разрешено только наложение")
         bfile = banner_src(spec) if spec else None  # до QUIET: свой баннер качается по ключу бота
         when = spec.get("when") if spec.get("when") in ("all", "mid", "pause") else "all"
         area = float(spec.get("area") or BANNER_AREA)  # правила биржи из бота; не сказано — как у Botara
@@ -1722,9 +1803,10 @@ def main():
                                 banner, style, spans, beats)
                 corrections=[]
                 issues=[]
+                scan={}
                 try:
-                    issues=inspect_picture(clip,total_k)
-                    fixes=review_cut(clip,cs,total_k,lay,bool(banner)) if issues and not series else {}
+                    issues=inspect_picture(clip,total_k,scan)
+                    fixes=review_cut(clip,cs,total_k,lay,False) if issues and not series and not spec else {}
                     if ambient:
                         fixes = {key:value for key,value in fixes.items() if key not in ("slow","pauses","abrupt")}
                     lay, corrections=correct_cut(clip,fixes,part,start,m,words,spans,style,beats,hook,banner,game,lay,subs,cs,look,
@@ -1732,7 +1814,14 @@ def main():
                 except Exception as exc:
                     print("Оставил первую сборку:",type(exc).__name__,flush=True)
                 details = {"duration":round(dur(clip),2),"story":bool(m.get("story")),"corrections":corrections}
-                details.update(signals,quality=issues)
+                try:
+                    screen_clip(clip,scene,details["duration"],banner,spec,scan)
+                except Exception as exc:
+                    scan.update(requested=bool(spec),flags=["нет технической проверки"])
+                    print("Проверка клипа:",type(exc).__name__,flush=True)
+                if spec:
+                    details["banner"]=spec.get("name") or "Баннер"
+                details.update(signals,quality=issues,scan=scan)
                 if series:
                     if abs(details["duration"]-d)>.55:
                         raise ValueError("Неполный видеоряд серии")
@@ -1749,7 +1838,7 @@ def main():
                 series_tag = {THEN_NOW:"тогдаисейчас",BELOW:"подземелья",FINDS:"находки",RISK:"ценаошибки"}.get(theme)
                 labels = ([series_tag] if series_tag else []) + list(m.get("tags") or [])
                 tags = " ".join("#" + t for t in clean_tags(labels, who))
-                if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower():
+                if banner and spec.get("tag") and spec["tag"].lower() not in tags.lower().split():
                     tags = f"{tags} {spec['tag']}".strip()  # обязательный хэштег рекламодателя (#botara)
                 part_number = m.get("part", k + part0)
                 head_line = m["title"] + (f" (часть {part_number})" if len(moments) > 1 or part0 or recovery else "")
